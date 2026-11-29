@@ -1,0 +1,3443 @@
+// Project MK Launcher: a cinematic local front end for the xcl scripts in <root>\work.
+// PLAY runs work\launch-vibr.ps1 -Fast -Ports (VI-BR-PORT; original game files held read-only).
+// PRELOAD runs its -Warm mode (shaders and pipelines ahead of time); REBUILD builds VI-BR-PORT.
+// ENGINE switches PLAY / PRELOAD / REBUILD / RUN LOGS between VI-BR-PORT and trustno1-coder VIctory-NVIDIA
+// (D:\VictoryNvidia-Source, launch-victorynvidia.ps1); the line under the title shows live fps while a game runs.
+// Nothing here touches the original game files.
+//   --write-icon <path.ico>   write the app icon and exit
+//   --snapshot <path.png>     render ~4.5 s of the intro, save that frame and exit
+#![windows_subsystem = "windows"]
+
+use ab_glyph::{Font, FontVec, OutlineCurve, VariableFont};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::io::{Read, Seek, SeekFrom};
+use std::num::NonZeroU32;
+use std::path::{Path as FsPath, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tiny_skia::{
+    Color, FillRule, FilterQuality, GradientStop, LineCap, LinearGradient, Paint, Path, PathBuilder, Pattern, Pixmap,
+    PixmapPaint, Point, PremultipliedColorU8, RadialGradient, Rect, Shader, SpreadMode, Stroke, Transform,
+};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::{CursorIcon, Icon, Window, WindowId};
+
+const W: f32 = 1040.0;
+const H: f32 = 600.0;
+const HZ: f32 = 382.0; // horizon
+const SUN_X: f32 = 800.0;
+const TITLE: &str = "Project MK Launcher";
+const GOLD: (u8, u8, u8) = (242, 200, 120);
+const INK: (u8, u8, u8) = (12, 10, 22);
+
+// ---------------------------------------------------------------- drawing helpers
+fn c(a: f32, r: u8, g: u8, b: u8) -> Color {
+    Color::from_rgba8(r, g, b, a.clamp(0.0, 255.0) as u8)
+}
+fn cg(a: f32, k: (u8, u8, u8)) -> Color {
+    c(a, k.0, k.1, k.2)
+}
+fn ease(p: f32) -> f32 {
+    let p = p.clamp(0.0, 1.0);
+    1.0 - (1.0 - p).powi(3)
+}
+fn lerp(a: f32, b: f32, k: f32) -> f32 {
+    a + (b - a) * k
+}
+fn solid(col: Color) -> Paint<'static> {
+    let mut p = Paint::default();
+    p.set_color(col);
+    p.anti_alias = true;
+    p
+}
+fn shader_paint(sh: Shader<'static>) -> Paint<'static> {
+    let mut p = Paint::default();
+    p.shader = sh;
+    p.anti_alias = true;
+    p
+}
+fn stops(v: &[(f32, Color)]) -> Vec<GradientStop> {
+    v.iter().map(|(p, c)| GradientStop::new(*p, *c)).collect()
+}
+fn lin(x0: f32, y0: f32, x1: f32, y1: f32, v: &[(f32, Color)]) -> Paint<'static> {
+    match LinearGradient::new(Point::from_xy(x0, y0), Point::from_xy(x1, y1), stops(v), SpreadMode::Pad, Transform::identity()) {
+        Some(s) => shader_paint(s),
+        None => solid(v[0].1),
+    }
+}
+/// Elliptical radial gradient centred at (cx, cy).
+fn glow(cx: f32, cy: f32, rx: f32, ry: f32, v: &[(f32, Color)]) -> Paint<'static> {
+    let ts = Transform::from_row(rx, 0.0, 0.0, ry, cx, cy);
+    match RadialGradient::new(Point::from_xy(0.0, 0.0), Point::from_xy(0.0, 0.0), 1.0, stops(v), SpreadMode::Pad, ts) {
+        Some(s) => shader_paint(s),
+        None => solid(v[0].1),
+    }
+}
+fn rect_path(x: f32, y: f32, w: f32, h: f32) -> Option<Path> {
+    Rect::from_xywh(x, y, w.max(0.01), h.max(0.01)).map(PathBuilder::from_rect)
+}
+fn rrect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+    let k = 0.5523 * r;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+fn poly(pts: &[(f32, f32)]) -> Option<Path> {
+    let mut pb = PathBuilder::new();
+    for (i, (x, y)) in pts.iter().enumerate() {
+        if i == 0 {
+            pb.move_to(*x, *y)
+        } else {
+            pb.line_to(*x, *y)
+        }
+    }
+    pb.close();
+    pb.finish()
+}
+fn fill(pm: &mut Pixmap, p: Option<Path>, paint: &Paint, ts: Transform) {
+    if let Some(p) = p {
+        pm.fill_path(&p, paint, FillRule::Winding, ts, None);
+    }
+}
+fn stroke(pm: &mut Pixmap, p: Option<Path>, w: f32, col: Color, ts: Transform) {
+    if let Some(p) = p {
+        let st = Stroke { width: w, line_cap: LineCap::Round, ..Default::default() };
+        pm.stroke_path(&p, &solid(col), &st, ts, None);
+    }
+}
+fn line(pm: &mut Pixmap, x0: f32, y0: f32, x1: f32, y1: f32, w: f32, col: Color, ts: Transform) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0, y0);
+    pb.line_to(x1, y1);
+    stroke(pm, pb.finish(), w, col, ts);
+}
+struct Rng(u64);
+impl Rng {
+    fn f(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+
+// ---------------------------------------------------------------- text (glyph outlines -> paths)
+#[derive(Clone, Copy)]
+enum F {
+    Heavy,
+    Ui,
+    Bold,
+}
+struct Shape {
+    glyphs: Vec<Path>,
+    width: f32,
+}
+struct Text {
+    heavy: FontVec,
+    ui: FontVec,
+    bold: FontVec,
+    cache: HashMap<(u8, String, u32, u32), Rc<Shape>>,
+}
+fn load_font(files: &[&str], axes: &[(&[u8; 4], f32)]) -> FontVec {
+    for f in files {
+        let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+        if let Ok(bytes) = std::fs::read(format!("{windir}\\Fonts\\{f}")) {
+            if let Ok(mut font) = FontVec::try_from_vec(bytes) {
+                for (tag, v) in axes {
+                    font.set_variation(tag, *v);
+                }
+                return font;
+            }
+        }
+    }
+    panic!("no usable font in C:\\Windows\\Fonts");
+}
+impl Text {
+    fn load() -> Text {
+        Text {
+            heavy: load_font(&["bahnschrift.ttf", "seguibl.ttf", "arialbd.ttf"], &[(b"wght", 700.0), (b"wdth", 75.0)]),
+            ui: load_font(&["bahnschrift.ttf", "segoeui.ttf", "arial.ttf"], &[(b"wght", 350.0), (b"wdth", 100.0)]),
+            bold: load_font(&["bahnschrift.ttf", "seguisb.ttf", "arialbd.ttf"], &[(b"wght", 600.0), (b"wdth", 100.0)]),
+            cache: HashMap::new(),
+        }
+    }
+    fn shape(&mut self, f: F, s: &str, px: f32, track: f32) -> Rc<Shape> {
+        let key = (f as u8, s.to_string(), px.to_bits(), track.to_bits());
+        if let Some(v) = self.cache.get(&key) {
+            return v.clone();
+        }
+        if self.cache.len() > 400 {
+            self.cache.clear();
+        }
+        let font = match f {
+            F::Heavy => &self.heavy,
+            F::Ui => &self.ui,
+            F::Bold => &self.bold,
+        };
+        let upe = font.units_per_em().unwrap_or(1000.0);
+        let k = px / upe;
+        let mut x = 0.0f32;
+        let mut prev = None;
+        let mut glyphs = Vec::new();
+        for ch in s.chars() {
+            let id = font.glyph_id(ch);
+            if let Some(p) = prev {
+                x += font.kern_unscaled(p, id) * k;
+            }
+            if let Some(ol) = font.outline(id) {
+                let ox = x;
+                let m = |p: ab_glyph::Point| (ox + p.x * k, -p.y * k);
+                let mut pb = PathBuilder::new();
+                let mut last: Option<(f32, f32)> = None;
+                for cv in &ol.curves {
+                    let (a, end) = match cv {
+                        OutlineCurve::Line(a, b) => (*a, *b),
+                        OutlineCurve::Quad(a, _, b) => (*a, *b),
+                        OutlineCurve::Cubic(a, _, _, b) => (*a, *b),
+                    };
+                    let sa = m(a);
+                    let jump = match last {
+                        Some(l) => (l.0 - sa.0).abs() > 0.001 || (l.1 - sa.1).abs() > 0.001,
+                        None => true,
+                    };
+                    if jump {
+                        if last.is_some() {
+                            pb.close();
+                        }
+                        pb.move_to(sa.0, sa.1);
+                    }
+                    match cv {
+                        OutlineCurve::Line(_, b) => {
+                            let q = m(*b);
+                            pb.line_to(q.0, q.1)
+                        }
+                        OutlineCurve::Quad(_, c1, b) => {
+                            let (q1, q) = (m(*c1), m(*b));
+                            pb.quad_to(q1.0, q1.1, q.0, q.1)
+                        }
+                        OutlineCurve::Cubic(_, c1, c2, b) => {
+                            let (q1, q2, q) = (m(*c1), m(*c2), m(*b));
+                            pb.cubic_to(q1.0, q1.1, q2.0, q2.1, q.0, q.1)
+                        }
+                    }
+                    last = Some(m(end));
+                }
+                pb.close();
+                if let Some(p) = pb.finish() {
+                    glyphs.push(p);
+                }
+            }
+            x += font.h_advance_unscaled(id) * k + track;
+            prev = Some(id);
+        }
+        let sh = Rc::new(Shape { glyphs, width: (x - track).max(0.0) });
+        self.cache.insert(key, sh.clone());
+        sh
+    }
+}
+fn draw_shape(pm: &mut Pixmap, sh: &Shape, x: f32, y: f32, paint: &Paint, ts: Transform) {
+    let t = ts.pre_translate(x, y);
+    for g in &sh.glyphs {
+        pm.fill_path(g, paint, FillRule::Winding, t, None);
+    }
+}
+
+// ---------------------------------------------------------------- engines
+/// One runtime the launcher can start. Scripts are absolute or relative to <root>\work.
+struct Engine {
+    name: &'static str,
+    /// The game's victory.exe lives under this folder (lower case, for matching).
+    exe_dir: &'static str,
+    play: (&'static str, &'static [&'static str]),
+    preload: (&'static str, &'static [&'static str]),
+    /// Folder holding the run folders and their name prefix (None: <root>\work).
+    runs: (Option<&'static str>, &'static str),
+    git_head: &'static str,
+}
+const BUILTIN: [Engine; 2] = [
+    Engine {
+        name: "VI-BR-PORT",
+        exe_dir: r"\work\vi-br-port\",
+        // Always 1920x1080: the warmed pipelines (PRELOAD) are for that output size, and
+        // another size makes the title ask for ~4,000 pipelines that are not there
+        // (10-12 fps while they build, run 2026-11-26 18:02 at 1600x900).
+        // Since 2026-11-27: branch local/good-1127 with upstream's play.ps1 settings (-Upstream)
+        // and its own cache (vibr-cache-1127): 13.8 fps in the world against 10-11 at equal draws.
+        // The old -Fast build: target\release\good-upstream-backup\victory.exe, cache vibr-data\cache.
+        play: ("launch-vibr.ps1", &["-Upstream", "-Cache", "vibr-cache-1129", "-Seconds", "0", "-Display", "1920x1080"]),
+        preload: ("launch-vibr.ps1", &["-Upstream", "-Cache", "vibr-cache-1129", "-Warm", "-Display", "1920x1080"]),
+        runs: (None, "vibr-run-"),
+        git_head: r"VI-BR-PORT\.git\HEAD",
+    },
+    // trustno1-coder VIctory-NVIDIA (2026-11-27, 0cef07e): steadier frames and better light than
+    // VI-BR-PORT here (frame-time spread 63 ms against 97), Series S, no DLSS / frame generation.
+    // (victory-fork, the former second choice, stays in D:\VictoryFork-Source, off the launcher.)
+    Engine {
+        name: "VICTORY-NVIDIA",
+        exe_dir: r"d:\victorynvidia-source\",
+        play: (r"D:\VictoryNvidia-Source\launch-victorynvidia.ps1", &["-Seconds", "0"]),
+        preload: (r"D:\VictoryNvidia-Source\launch-victorynvidia.ps1", &["-Warm"]),
+        runs: (Some(r"D:\VictoryNvidia-Source\runs"), "run-"),
+        git_head: r"D:\VictoryNvidia-Source\VIctory-NVIDIA\.git\HEAD",
+    },
+];
+/// Built-in engines plus the forks added in the REPOS panel (work\launcher-repos.txt, kind "fork").
+static ENGINE_LIST: std::sync::RwLock<Vec<&'static Engine>> = std::sync::RwLock::new(Vec::new());
+fn engines() -> Vec<&'static Engine> {
+    let g = ENGINE_LIST.read().unwrap();
+    if g.is_empty() {
+        BUILTIN.iter().collect()
+    } else {
+        g.clone()
+    }
+}
+fn leak(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+/// Adds any fork listed in launcher-repos.txt that is not an engine yet. Each fork runs through the
+/// NVIDIA launch script with its own -Base folder (data, cache, runs) and its own -Repo (code).
+fn sync_engines(work: &FsPath) {
+    let text = std::fs::read_to_string(work.join("launcher-repos.txt")).unwrap_or_default();
+    let mut list = ENGINE_LIST.write().unwrap();
+    if list.is_empty() {
+        list.extend(BUILTIN.iter());
+    }
+    // The NVIDIA build may sit somewhere else on another PC: its row's data folder decides.
+    let rows: Vec<Vec<String>> = text
+        .lines()
+        .map(|l| l.trim().trim_start_matches('\u{feff}'))
+        .filter(|l| !l.starts_with('#') && l.contains('|'))
+        .map(|l| l.split('|').map(str::to_string).collect())
+        .collect();
+    let nv_base = rows.iter().find(|f| f.len() >= 5 && f[3] == "nvidia" && !f[4].is_empty()).map(|f| f[4].clone()).unwrap_or_else(|| r"D:\VictoryNvidia-Source".into());
+    let nv_path = format!("{nv_base}\\launch-victorynvidia.ps1");
+    let has_new_fork = rows.iter().any(|f| f.len() >= 5 && f[3] == "fork" && !list.iter().any(|e| e.name == f[0]));
+    let slot = list.iter().position(|e| e.name == "VICTORY-NVIDIA");
+    let nv_moved = slot.is_some_and(|i| list[i].play.0 != nv_path);
+    if !has_new_fork && !nv_moved {
+        return; // nothing new: leak nothing
+    }
+    let nv: &'static str = leak(nv_path);
+    if let Some(slot) = slot {
+        if nv_moved {
+            list[slot] = Box::leak(Box::new(Engine {
+                name: "VICTORY-NVIDIA",
+                exe_dir: leak(format!("{}\\", nv_base.to_lowercase())),
+                play: (nv, &["-Seconds", "0"]),
+                preload: (nv, &["-Warm"]),
+                runs: (Some(leak(format!("{nv_base}\\runs"))), "run-"),
+                git_head: leak(format!("{nv_base}\\VIctory-NVIDIA\\.git\\HEAD")),
+            }));
+        }
+    }
+    for f in &rows {
+        if f.len() < 5 || f[3] != "fork" || list.iter().any(|e| e.name == f[0]) {
+            continue;
+        }
+        let (name, dir, base) = (leak(f[0].to_string()), f[1].to_string(), f[4].to_string());
+        let (b, d) = (leak(base.clone()), leak(dir.clone()));
+        let play: &'static [&'static str] = Box::leak(vec!["-Seconds", "0", "-Base", b, "-Repo", d].into_boxed_slice());
+        let pre: &'static [&'static str] = Box::leak(vec!["-Warm", "-Base", b, "-Repo", d].into_boxed_slice());
+        list.push(Box::leak(Box::new(Engine {
+            name,
+            exe_dir: leak(format!("{}\\", dir.to_lowercase())),
+            play: (nv, play),
+            preload: (nv, pre),
+            runs: (Some(leak(format!("{base}\\runs"))), "run-"),
+            git_head: leak(format!("{dir}\\.git\\HEAD")),
+        })));
+    }
+}
+/// Where the game is (chosen at first start); every build reads it, none writes to it.
+fn game_folder_file() -> PathBuf {
+    PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("ProjectMK").join("game-folder.txt")
+}
+fn game_folder_ok() -> bool {
+    std::fs::read_to_string(game_folder_file())
+        .map(|s| PathBuf::from(s.trim().trim_start_matches('\u{feff}').trim()).join("game_scarlett_master.exe").exists())
+        .unwrap_or(false)
+}
+const REPO_UP: [&str; 6] = ["repo_up_0", "repo_up_1", "repo_up_2", "repo_up_3", "repo_up_4", "repo_up_5"];
+/// One line of the REPOS panel (work\repo-status\<name>.txt: "state|new|head|note").
+#[derive(Clone, Default)]
+struct RepoRow {
+    name: String,
+    state: String,
+    count: u32,
+    head: String,
+    note: String,
+    /// The script process working on it, and how old the status file is (seconds).
+    pid: Option<u32>,
+    age: u64,
+}
+fn read_repo_rows(work: &FsPath) -> (Vec<RepoRow>, Option<RepoRow>) {
+    let sd = work.join("repo-status");
+    let parse = |name: &str, p: PathBuf| {
+        let s = std::fs::read_to_string(&p).unwrap_or_default();
+        let s = s.trim_start_matches('\u{feff}').trim_end();
+        let f: Vec<&str> = s.splitn(5, '|').collect();
+        RepoRow {
+            name: name.to_string(),
+            state: f.first().copied().unwrap_or("").to_string(),
+            count: f.get(1).and_then(|v| v.parse().ok()).unwrap_or(0),
+            head: f.get(2).copied().unwrap_or("").to_string(),
+            note: f.get(3).copied().unwrap_or("").to_string(),
+            pid: f.get(4).and_then(|v| v.trim().parse().ok()),
+            age: std::fs::metadata(&p).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).map(|d| d.as_secs()).unwrap_or(0),
+        }
+    };
+    let rows = std::fs::read_to_string(work.join("launcher-repos.txt"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim_start_matches('\u{feff}'))
+        .filter(|l| !l.starts_with('#') && l.contains('|'))
+        .map(|l| {
+            let name = l.split('|').next().unwrap_or("");
+            parse(name, sd.join(format!("{name}.txt")))
+        })
+        .collect();
+    let add = sd.join("_add.txt");
+    // a failed add is shown for 10 minutes, then forgotten
+    let add = add.exists().then(|| parse("NEW BUILD", add)).filter(|a| a.state != "FAILED" || a.age < 600);
+    (rows, add)
+}
+/// Text on the Windows clipboard (empty if there is none).
+fn clipboard_text() -> String {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    let mut out = String::new();
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return out;
+        }
+        let h = GetClipboardData(CF_UNICODETEXT);
+        if !h.is_null() {
+            let p = GlobalLock(h) as *const u16;
+            if !p.is_null() {
+                let mut n = 0;
+                while *p.add(n) != 0 && n < 4096 {
+                    n += 1;
+                }
+                out = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+    }
+    out
+}
+/// A GitHub repo link in any common form ("https://github.com/owner/repo", "github.com/owner/repo/tree/main",
+/// "owner/repo.git") as its plain https link, or None if it is not one.
+fn repo_link(s: &str) -> Option<(String, String, String)> {
+    let s = s.trim().trim_end_matches('/');
+    let rest = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")).unwrap_or(s);
+    let rest = rest.strip_prefix("www.").unwrap_or(rest);
+    let rest = rest.strip_prefix("github.com/").unwrap_or(if s.contains("://") || s.contains("github.com") { "" } else { rest });
+    let mut parts = rest.split('/');
+    let owner = parts.next()?.to_string();
+    let repo = parts.next()?.trim_end_matches(".git").to_string();
+    let ok = |v: &str| !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c));
+    (ok(&owner) && ok(&repo)).then(|| (format!("https://github.com/{owner}/{repo}"), owner, repo))
+}
+/// A build's waiting changes (hash, subject), written by mk-repos.ps1 -Check.
+fn load_news(work: &FsPath, name: &str) -> Vec<(String, String)> {
+    std::fs::read_to_string(work.join("repo-status").join(format!("{name}.news.txt")))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim_start_matches('\u{feff}'))
+        .filter_map(|l| l.split_once('|').map(|(h, s)| (h.to_string(), s.to_string())))
+        .collect()
+}
+/// The line under the build's name on HOME: what is going on, in plain words.
+fn home_line(st: &Status) -> String {
+    if st.game {
+        return "Playing now. The numbers below update every couple of seconds.".into();
+    }
+    if st.any_game {
+        return "Another build's game is open. Close it to play this one.".into();
+    }
+    match st.history.iter().rev().find(|h| h.0 > 0.0) {
+        Some((fps, _)) => format!("Last time in the world it ran at {fps:.1} fps."),
+        None if st.history.is_empty() => "Not played yet. Press PLAY to start.".into(),
+        None => "Hasn't reached the open world yet.".into(),
+    }
+}
+fn repo_busy(state: &str) -> bool {
+    matches!(state, "CHECKING" | "UPDATING" | "BUILDING" | "ADDING")
+}
+fn runs_dir(work: &FsPath, e: &Engine) -> PathBuf {
+    e.runs.0.map(PathBuf::from).unwrap_or_else(|| work.to_path_buf())
+}
+fn engine_file(work: &FsPath) -> PathBuf {
+    work.join("launcher-engine.txt")
+}
+fn load_engine(work: &FsPath) -> usize {
+    std::fs::read_to_string(engine_file(work))
+        .ok()
+        .and_then(|s| engines().iter().position(|e| e.name == s.trim()))
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------- live status (background thread)
+#[derive(Clone, Default)]
+struct Status {
+    ready: bool,
+    game: bool,
+    pre: bool,
+    has_log: bool,
+    done: u32,
+    total: u32,
+    pipes: u32,
+    /// Fixed drives found on this PC: letter, GB free, GB total, and "GAME" / "BUILDS" when they hold those.
+    drives: Vec<(char, f64, f64, &'static str)>,
+    /// Which engine the figures below are for.
+    engine: usize,
+    /// Live figures from the running game's newest "N fps, M ms/frame ..., D draws/frame" line.
+    fps: f32,
+    ms: f32,
+    draws: u32,
+    ram_gb: f32,
+    /// One-line summary of the newest finished run (empty: none).
+    last: String,
+    /// PRELOAD column text when the engine has no progress count.
+    pre_note: String,
+    /// The selected engine's git branch (top bar).
+    build: String,
+    /// REPOS panel rows, and the repo being added (if any).
+    repos: Vec<RepoRow>,
+    adding: Option<RepoRow>,
+    /// Every engine's newest finished run, summarised (engine name, summary), for the BUILDS cards.
+    lasts: Vec<(String, String)>,
+    /// Any build's game is running (not only the selected one).
+    any_game: bool,
+    /// The selected build's recent runs, newest last: average fps in the world (0: never got there), crashed.
+    history: Vec<(f32, bool)>,
+}
+
+/// Parses a "victory_gpu::host: 8.6 fps, 116.0 ms/frame (...), 4023 draws/frame" line.
+fn fps_line(l: &str) -> Option<(f32, f32, u32)> {
+    if !l.contains(" fps, ") {
+        return None;
+    }
+    // Logs written with colour carry ANSI escapes ("\x1b[2m:\x1b[0m") inside the line.
+    let clean = strip_ansi(l);
+    let l = clean.as_str();
+    let rest = &l[l.find("victory_gpu::host: ")? + 19..];
+    let (fps, rest) = rest.split_once(" fps, ")?;
+    let fps = fps.trim().parse::<f32>().ok()?;
+    let ms = rest.split_once(" ms/frame")?.0.trim().parse::<f32>().ok()?;
+    let di = rest.find(" draws/fr")?;
+    let draws = rest[..di].rsplit(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok()?;
+    Some((fps, ms, draws))
+}
+/// The line without ANSI colour escapes (ESC '[' ... letter).
+fn strip_ansi(l: &str) -> String {
+    let mut out = String::with_capacity(l.len());
+    let mut it = l.chars();
+    while let Some(ch) = it.next() {
+        if ch == '\u{1b}' {
+            for c2 in it.by_ref() {
+                if c2.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+/// Seconds of the day from a log line's first "HH:MM:SS" (stamps read
+/// "2026-11-27T04:23:39.1Z" or, since VI-BR-PORT of 27 Nov, "27/11/2026 13:05:20").
+fn stamp_secs(l: &str) -> Option<u32> {
+    let b = l.as_bytes();
+    let head = b.len().min(64);
+    (0..head.saturating_sub(7)).find_map(|i| {
+        let w = &b[i..i + 8];
+        let d = |k: usize| w[k].is_ascii_digit();
+        if d(0) && d(1) && w[2] == b':' && d(3) && d(4) && w[5] == b':' && d(6) && d(7) {
+            let n = |k: usize| ((w[k] - b'0') * 10 + (w[k + 1] - b'0')) as u32;
+            Some(n(0) * 3600 + n(3) * 60 + n(6))
+        } else {
+            None
+        }
+    })
+}
+/// "3M 31S  /  AVG 8.2 FPS IN WORLD  /  FILES UNCHANGED" for a finished run folder.
+fn run_summary(dir: &FsPath) -> String {
+    use std::io::BufRead;
+    let Ok(f) = std::fs::File::open(dir.join("stderr.log")) else { return String::new() };
+    let (mut first, mut lastt, mut sum, mut n) = (None, None, 0.0f64, 0u32);
+    for l in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+        if let Some(s) = stamp_secs(&l) {
+            first.get_or_insert(s);
+            lastt = Some(s);
+        }
+        if let Some((fps, _, draws)) = fps_line(&l) {
+            if draws > 2000 {
+                sum += fps as f64;
+                n += 1;
+            }
+        }
+    }
+    let mut parts = Vec::new();
+    if let (Some(a), Some(b)) = (first, lastt) {
+        let d = (b + 86400 - a) % 86400;
+        parts.push(format!("{}M {:02}S", d / 60, d % 60));
+    }
+    parts.push(if n > 0 { format!("AVG {:.1} FPS IN WORLD", sum / n as f64) } else { "NOT IN WORLD YET".into() });
+    if let Ok(c) = std::fs::read_to_string(dir.join("source-check.json")) {
+        parts.push(if c.contains("true") { "FILES UNCHANGED".into() } else { "FILES CHANGED!".into() });
+    }
+    if read_tail(&dir.join("stderr.log"), 65536).contains("unhandled exception") {
+        parts.push("CRASHED".into());
+    }
+    parts.join("   /   ")
+}
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+fn disk(root: &str) -> (f64, f64) {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+    let ok = unsafe { GetDiskFreeSpaceExW(wide(root).as_ptr(), &mut avail, &mut total, &mut free) };
+    if ok != 0 {
+        (avail as f64 / 1073741824.0, total as f64 / 1073741824.0)
+    } else {
+        (0.0, 1.0)
+    }
+}
+/// Every fixed (internal or USB hard) drive Windows reports, found fresh each time so a plugged-in
+/// drive shows up. When there are more than three, the game's drive and the builds' drive come first.
+fn fixed_drives(work: &FsPath) -> Vec<(char, f64, f64, &'static str)> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    const DRIVE_FIXED: u32 = 3;
+    let mask = unsafe { GetLogicalDrives() };
+    let game = std::fs::read_to_string(game_folder_file()).ok().and_then(|s| s.trim().trim_start_matches('\u{feff}').chars().next()).map(|c| c.to_ascii_uppercase());
+    let builds = work.to_string_lossy().chars().next().map(|c| c.to_ascii_uppercase());
+    let mut out: Vec<(char, f64, f64, &'static str)> = (0..26u8)
+        .filter(|i| mask & (1 << i) != 0)
+        .map(|i| (b'A' + i) as char)
+        .filter(|l| unsafe { GetDriveTypeW(wide(&format!("{l}:\\")).as_ptr()) } == DRIVE_FIXED)
+        .filter_map(|l| {
+            let (free, total) = disk(&format!("{l}:\\"));
+            let tag = match (Some(l) == game, Some(l) == builds) {
+                (true, true) => "GAME + BUILDS",
+                (true, false) => "GAME",
+                (false, true) => "BUILDS",
+                _ => "",
+            };
+            (total > 0.0).then_some((l, free, total, tag))
+        })
+        .collect();
+    if out.len() > 3 {
+        out.sort_by_key(|d| (d.3.is_empty(), d.0));
+        out.truncate(3);
+        out.sort_by_key(|d| d.0);
+    }
+    out
+}
+fn newest(dir: &FsPath, prefix: &str, want_dir: bool) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(prefix) && e.path().is_dir() == want_dir)
+        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
+        .map(|e| e.path())
+}
+fn read_tail(p: &FsPath, n: u64) -> String {
+    let mut s = String::new();
+    if let Ok(mut f) = std::fs::File::open(p) {
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let _ = f.seek(SeekFrom::Start(len.saturating_sub(n)));
+        let mut b = Vec::new();
+        let _ = f.read_to_end(&mut b);
+        // Windows PowerShell's Tee-Object writes UTF-16 LE (warm-shaders.log): many NULs.
+        let nuls = b.iter().filter(|&&x| x == 0).count();
+        s = if b.len() >= 4 && nuls * 3 > b.len() {
+            let start = if b[0] == 0xFF && b[1] == 0xFE { 2 } else { (len.saturating_sub(n) % 2) as usize };
+            let units: Vec<u16> = b[start..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            String::from_utf16_lossy(&units)
+        } else {
+            String::from_utf8_lossy(&b).into_owned()
+        };
+    }
+    s
+}
+fn status_thread(work: PathBuf, engine: Arc<AtomicUsize>, out: Arc<Mutex<Status>>) {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut sys = System::new();
+    // The newest finished run's summary, kept until a newer run folder or log size shows up.
+    let mut summary: (PathBuf, u64, String) = (PathBuf::new(), 0, String::new());
+    let mut lasts_cache: HashMap<PathBuf, (u64, String)> = HashMap::new();
+    loop {
+        let mut s = Status::default();
+        sync_engines(&work);
+        let list = engines();
+        let ei = engine.load(Ordering::Relaxed).min(list.len() - 1);
+        let eng = list[ei];
+        let is_vibr = eng.name == "VI-BR-PORT";
+        s.engine = ei;
+        s.build = build_tag(&work, eng);
+        (s.repos, s.adding) = read_repo_rows(&work);
+        // A job whose script is gone (closed, crashed, PC restarted) is not busy any more.
+        let have_procs = !sys.processes().is_empty();
+        for row in s.repos.iter_mut().chain(s.adding.iter_mut()) {
+            if have_procs && repo_busy(&row.state) {
+                let gone = match row.pid {
+                    Some(p) => sys.process(sysinfo::Pid::from_u32(p)).is_none(),
+                    None => row.age > 30, // the launcher's own "starting" mark, never picked up
+                };
+                if gone {
+                    row.state = "FAILED".into();
+                    row.note = "stopped before finishing".into();
+                }
+            }
+        }
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always).with_exe(UpdateKind::OnlyIfNotSet).with_memory(),
+        );
+        for p in sys.processes().values() {
+            if p.name().to_string_lossy().eq_ignore_ascii_case("victory.exe") {
+                if p.cmd().iter().any(|a| a == "run" || a == "play") {
+                    s.any_game = true; // some build's game is running (PLAY and updates wait)
+                }
+                // Only the selected engine's victory.exe (by its folder; any if the path is hidden).
+                let path = p.exe().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+                if !path.is_empty() && !path.contains(eng.exe_dir) {
+                    continue;
+                }
+                // `run` is the game; `shaders` / `warm` (VI-BR-PORT) or `preload` (VIctory-NVIDIA) the preload.
+                let cmd: Vec<String> = p.cmd().iter().map(|a| a.to_string_lossy().to_string()).collect();
+                if cmd.iter().any(|a| a == "shaders" || a == "warm" || a == "translate" || a == "preload") {
+                    s.pre = true;
+                }
+                if cmd.iter().any(|a| a == "run") {
+                    s.game = true;
+                    s.ram_gb = s.ram_gb.max(p.memory() as f32 / 1073741824.0);
+                }
+            }
+            if p.name().to_string_lossy().eq_ignore_ascii_case("xcl.exe") {
+                let cmd: Vec<String> = p.cmd().iter().map(|a| a.to_string_lossy().to_string()).collect();
+                if cmd.iter().any(|a| a == "--precompile") {
+                    s.pre = true;
+                }
+                if cmd.iter().any(|a| a == "run") {
+                    s.game = true;
+                }
+            }
+        }
+        // VI-BR-PORT preload (launch-vibr.ps1 -Warm): the newest run folder with a
+        // warm-shaders.log. Lines read "N shaders in the cache, ..." and, at the end,
+        // "N shaders in the cache, M do not translate, ..."; warm-pipelines.log is scanned
+        // for "N pipelines" style counts.
+        // Live figures / last-run summary from the selected engine's newest run folder.
+        let rdir = runs_dir(&work, eng);
+        if let Some(run) = std::fs::read_dir(&rdir).ok().and_then(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with(eng.runs.1) && e.path().join("stderr.log").exists())
+                .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
+                .map(|e| e.path())
+        }) {
+            if s.game {
+                if let Some((fps, ms, draws)) = read_tail(&run.join("stderr.log"), 262144).lines().rev().find_map(fps_line) {
+                    (s.fps, s.ms, s.draws) = (fps, ms, draws);
+                }
+            } else {
+                let len = std::fs::metadata(run.join("stderr.log")).map(|m| m.len()).unwrap_or(0);
+                if summary.0 != run || summary.1 != len {
+                    summary = (run.clone(), len, run_summary(&run));
+                }
+                s.last = summary.2.clone();
+            }
+        }
+        // VIctory-NVIDIA preload (launch-victorynvidia.ps1 -Warm): shown as running / done, no count.
+        if !is_vibr {
+            let warmed = std::fs::read_dir(&rdir)
+                .map(|rd| rd.filter_map(|e| e.ok()).any(|e| e.path().join("warm-shaders.log").exists()))
+                .unwrap_or(false);
+            s.pre_note = if s.pre { "RUNNING".into() } else if warmed { "DONE".into() } else { "NOT RUN".into() };
+        }
+        let vibr = is_vibr.then(|| std::fs::read_dir(&work).ok()).flatten().and_then(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with("vibr-run-") && e.path().join("warm-shaders.log").exists())
+                .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
+                .map(|e| e.path())
+        });
+        if let Some(dir) = vibr {
+            s.has_log = true;
+            for l in read_tail(&dir.join("warm-shaders.log"), 16384).lines() {
+                let mut words = l.split_whitespace();
+                let first = words.next().and_then(|v| v.parse::<u32>().ok());
+                if let (Some(n), true) = (first, l.contains("shaders in the cache")) {
+                    s.done = n;
+                    s.total = s.total.max(n).max(25_889);
+                    if let Some(bad) = l.split(", ").find(|p| p.ends_with("do not translate")) {
+                        if let Some(b) = bad.split_whitespace().next().and_then(|v| v.parse::<u32>().ok()) {
+                            s.total = n + b;
+                            s.done = n + b;
+                        }
+                    }
+                }
+            }
+            // "X of Y, T s" progress lines: X pipelines built so far.
+            for l in read_tail(&dir.join("warm-pipelines.log"), 8192).lines() {
+                let w: Vec<&str> = l.split_whitespace().collect();
+                if w.len() >= 3 && w[1] == "of" {
+                    if let Ok(n) = w[0].parse::<u32>() {
+                        s.pipes = s.pipes.max(n);
+                    }
+                }
+            }
+        } else if let Some(log) = is_vibr.then(|| std::fs::read_dir(&work).ok()).flatten().and_then(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    n.starts_with("xcl-preload-") && n.ends_with(".log")
+                })
+                .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
+                .map(|e| e.path())
+        }) {
+            s.has_log = true;
+            for l in read_tail(&log, 16384).lines() {
+                let l = l.trim();
+                if let Some(rest) = l.strip_prefix("pipelines: ") {
+                    if let Some(n) = rest.split_whitespace().next().and_then(|v| v.parse().ok()) {
+                        s.pipes = n;
+                    }
+                } else if let Some((a, b)) = l.split_once('/') {
+                    let b = b.split_whitespace().next().unwrap_or("");
+                    if let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) {
+                        s.done = a;
+                        s.total = b;
+                    }
+                }
+            }
+        }
+        s.drives = fixed_drives(&work);
+        // Last run of every build (BUILDS cards); summaries are cached by log size.
+        for (k, e) in list.iter().enumerate() {
+            if k == ei && s.game {
+                continue; // its log is still growing
+            }
+            let rd = runs_dir(&work, e);
+            let newest_run = std::fs::read_dir(&rd).ok().and_then(|rdd| {
+                rdd.filter_map(|x| x.ok())
+                    .filter(|x| x.file_name().to_string_lossy().starts_with(e.runs.1) && x.path().join("stderr.log").exists())
+                    .max_by_key(|x| x.metadata().and_then(|m| m.modified()).ok())
+                    .map(|x| x.path())
+            });
+            if let Some(run) = newest_run {
+                let len = std::fs::metadata(run.join("stderr.log")).map(|m| m.len()).unwrap_or(0);
+                let hit = lasts_cache.get(&run).filter(|c| c.0 == len).map(|c| c.1.clone());
+                let sum = hit.unwrap_or_else(|| {
+                    let v = run_summary(&run);
+                    lasts_cache.insert(run.clone(), (len, v.clone()));
+                    v
+                });
+                s.lasts.push((e.name.to_string(), sum));
+            }
+        }
+        // The selected build's last 10 runs for the chart on HOME (the running one left out).
+        let mut runs: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(&rdir)
+            .map(|rd| {
+                rd.filter_map(|x| x.ok())
+                    .filter(|x| x.file_name().to_string_lossy().starts_with(eng.runs.1) && x.path().join("stderr.log").exists())
+                    .filter_map(|x| Some((x.metadata().and_then(|m| m.modified()).ok()?, x.path())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        runs.sort_by_key(|r| r.0);
+        if s.game {
+            runs.pop();
+        }
+        for (_, run) in runs.iter().rev().take(10).rev() {
+            let len = std::fs::metadata(run.join("stderr.log")).map(|m| m.len()).unwrap_or(0);
+            let sum = match lasts_cache.get(run).filter(|c| c.0 == len) {
+                Some(c) => c.1.clone(),
+                None => {
+                    let v = run_summary(run);
+                    lasts_cache.insert(run.clone(), (len, v.clone()));
+                    v
+                }
+            };
+            let fps = sum.split("   /   ").find_map(|p| p.strip_prefix("AVG ").and_then(|v| v.split(' ').next()).and_then(|v| v.parse::<f32>().ok())).unwrap_or(0.0);
+            s.history.push((fps, sum.contains("CRASHED")));
+        }
+        s.ready = true;
+        *out.lock().unwrap() = s;
+        // Hidden for a game: every 4 s (to notice it closing). Hidden in the tray: once a minute,
+        // but at once when the window comes back.
+        let slept = Instant::now();
+        loop {
+            std::thread::sleep(Duration::from_millis(250));
+            let wait = match HIDDEN.load(Ordering::Relaxed) { 0 => 1500, 1 => 4000, _ => 60_000 };
+            if slept.elapsed() >= Duration::from_millis(wait) {
+                break;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- game settings (F1 menu file)
+/// DLSS choices (key in the F1 file, label). Series S uses only GDLSS_S (its picture sizes).
+const GDLSS: [(&str, &str); 6] = [("off", "OFF"), ("ultraperformance", "ULTRA PERFORMANCE"), ("performance", "PERFORMANCE"), ("balanced", "BALANCED"), ("quality", "QUALITY"), ("dlaa", "DLAA")];
+const GDLSS_S: [usize; 4] = [0, 2, 3, 4];
+const GRES: [&str; 3] = ["1440", "1080to1440", "4k"];
+const GFPS: [&str; 4] = ["30", "60", "120", "1000"];
+#[derive(Clone, PartialEq)]
+struct GameSettings {
+    series_x: bool,
+    dlss: usize,
+    res: usize,
+    fps: usize,
+    /// Frame generation: 0 off, else frames shown per frame drawn (2 to 4).
+    fg: u32,
+}
+/// The graphics card's name from the display adapters' registry keys, NVIDIA first
+/// (for example "NVIDIA GeForce RTX 4080").
+fn gpu_name() -> String {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    let mut first = String::new();
+    for i in 0..12 {
+        let key = format!(r"SYSTEM\CurrentControlSet\Control\Class\{{4d36e968-e325-11ce-bfc1-08002be10318}}\{i:04}");
+        let mut buf = [0u16; 256];
+        let mut len = (buf.len() * 2) as u32;
+        let r = unsafe {
+            RegGetValueW(HKEY_LOCAL_MACHINE, wide(&key).as_ptr(), wide("DriverDesc").as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr() as *mut c_void, &mut len)
+        };
+        if r != 0 {
+            continue;
+        }
+        let s = String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]);
+        if s.contains("NVIDIA") {
+            return s;
+        }
+        if first.is_empty() {
+            first = s;
+        }
+    }
+    first
+}
+/// Most frames DLSS frame generation can show per drawn frame on this card:
+/// RTX 50 up to 4, RTX 40 2, anything older 0 (no frame generation).
+fn fg_max(gpu: &str) -> u32 {
+    let Some(i) = gpu.find("RTX") else { return 0 };
+    let digits: String = gpu[i + 3..].trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
+    match digits.get(..2) {
+        Some("50") | Some("60") | Some("70") if digits.len() == 4 => 4,
+        Some("40") if digits.len() == 4 => 2,
+        _ => 0,
+    }
+}
+/// %LOCALAPPDATA%\victory\victory-settings.txt, the file the in-game F1 menu writes.
+fn menu_file() -> PathBuf {
+    PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("victory").join("victory-settings.txt")
+}
+fn load_game_settings() -> GameSettings {
+    let text = std::fs::read_to_string(menu_file()).unwrap_or_default();
+    let get = |k: &str| text.lines().find_map(|l| l.trim().strip_prefix(k).and_then(|r| r.strip_prefix('=')).map(|v| v.trim().to_string())).unwrap_or_default();
+    let series_x = get("VICTORY_MENU_CONSOLE") == "series-x";
+    let mut dlss = GDLSS.iter().position(|d| d.0 == get("VICTORY_MENU_DLSS")).unwrap_or(2);
+    if !series_x && dlss != 0 {
+        // on Series S the picture size decides the mode (as the launch script does)
+        dlss = match get("VICTORY_MENU_S_RES").as_str() { "540" => 2, "626" => 3, "720" | "1080" => 4, _ => if GDLSS_S.contains(&dlss) { dlss } else { 4 } };
+    }
+    let res = GRES.iter().position(|r| *r == get("VICTORY_MENU_RES")).unwrap_or(0);
+    let fps = match get("VICTORY_MENU_FPS").parse::<u32>().unwrap_or(1000) { 0..=30 => 0, 31..=60 => 1, 61..=120 => 2, _ => 3 };
+    let fg = match get("VICTORY_MENU_FRAMEGEN").parse::<u32>().unwrap_or(0) { 0 => 0, n => n.clamp(2, 4) };
+    GameSettings { series_x, dlss, res, fps, fg }
+}
+/// Writes only the launcher's keys; every other line (controller choice, presets...) is kept.
+fn save_game_settings(g: &GameSettings) -> std::io::Result<()> {
+    let p = menu_file();
+    let text = std::fs::read_to_string(&p).unwrap_or_else(|_| "# Saved by the F1 menu; applied over the play settings at every start (an empty value: unset).\n".into());
+    let s_res = match GDLSS[g.dlss].0 { "performance" => "540", "balanced" => "626", "quality" => "720", _ => "720" };
+    let mine: Vec<(&str, String)> = vec![
+        ("VICTORY_MENU_CONSOLE", if g.series_x { "series-x".into() } else { "series-s".into() }),
+        ("VICTORY_MENU_DLSS", GDLSS[g.dlss].0.into()),
+        ("VICTORY_MENU_S_RES", s_res.into()),
+        ("VICTORY_MENU_RES", GRES[g.res].into()),
+        ("VICTORY_MENU_FPS", GFPS[g.fps].into()),
+        ("VICTORY_MENU_FRAMEGEN", g.fg.to_string()),
+    ];
+    let mut out: Vec<String> = Vec::new();
+    let mut done = vec![false; mine.len()];
+    for l in text.lines() {
+        let key = l.split('=').next().unwrap_or("").trim();
+        if let Some(i) = mine.iter().position(|(k, _)| *k == key) {
+            out.push(format!("{}={}", mine[i].0, mine[i].1));
+            done[i] = true;
+        } else {
+            out.push(l.to_string());
+        }
+    }
+    for (i, (k, v)) in mine.iter().enumerate() {
+        if !done[i] {
+            out.push(format!("{k}={v}"));
+        }
+    }
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    std::fs::write(&p, out.join("\n") + "\n")
+}
+
+// ---------------------------------------------------------------- launcher UI state
+struct SettingsUi {
+    open: bool,
+    anim: f32,
+    /// The F1-menu settings shown in the SETTINGS panel.
+    g_draft: GameSettings,
+    g_saved: GameSettings,
+    /// This PC's graphics card and how far frame generation goes on it (0: not at all).
+    gpu: String,
+    fg_max: u32,
+    /// The launcher's own choices (tray), shown under the game settings.
+    l_draft: LauncherPrefs,
+    l_saved: LauncherPrefs,
+    /// WHAT'S NEW panel: which build (index into the repo rows), its waiting changes (hash, subject).
+    news_open: bool,
+    news_anim: f32,
+    news_idx: usize,
+    news_lines: Vec<(String, String)>,
+    /// ADD A BUILD panel: open, slide, the link being typed.
+    add_open: bool,
+    add_anim: f32,
+    add_text: String,
+    /// Sidebar page: 0 HOME, 1 BUILDS (page_anim slides between them).
+    page: u8,
+    page_anim: f32,
+    /// No game folder chosen yet: the first-start screen asks for it.
+    need_game: bool,
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn launcher_prefs_default_and_parse() {
+        assert_eq!(parse_prefs(""), LauncherPrefs { close_to_tray: true, hide_playing: true, told: false });
+        assert_eq!(parse_prefs("\u{feff}close_to_tray=0\nhide_while_playing=0\ntray_told=1\n"), LauncherPrefs { close_to_tray: false, hide_playing: false, told: true });
+    }
+    #[test]
+    fn repo_links_in_common_forms() {
+        let url = |s: &str| repo_link(s).map(|l| l.0);
+        assert_eq!(url("https://github.com/zm0kiemedia/Neptune_VI"), Some("https://github.com/zm0kiemedia/Neptune_VI".into()));
+        assert_eq!(url("  github.com/a-b/c.d.git/ "), Some("https://github.com/a-b/c.d".into()));
+        assert_eq!(url("https://github.com/owner/repo/tree/main/src"), Some("https://github.com/owner/repo".into()));
+        assert_eq!(url("owner/repo"), Some("https://github.com/owner/repo".into()));
+        assert_eq!(url("https://gitlab.com/owner/repo"), None);
+        assert_eq!(url("hello"), None);
+        assert_eq!(url("https://github.com/owner"), None);
+        assert_eq!(url("https://github.com/own er/repo"), None);
+    }
+
+    #[test]
+    fn game_settings_keep_other_lines_and_round_trip() {
+        let dir = std::env::temp_dir().join("mk-launcher-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("victory")).unwrap();
+        std::fs::write(dir.join("victory").join("victory-settings.txt"), "# head\nVICTORY_MENU_FPS=1000\nVICTORY_MENU_RES=1080to1440\nVICTORY_MENU_DLSS=balanced\nVICTORY_MENU_S_RES=626\nVICTORY_CONTROLS=gamepad\nVICTORY_PROMPTS=pad\n").unwrap();
+        std::env::set_var("LOCALAPPDATA", &dir);
+        let g = load_game_settings();
+        assert!(!g.series_x && g.dlss == 3 && g.res == 1 && g.fps == 3 && g.fg == 0);
+        assert_eq!((fg_max("NVIDIA GeForce RTX 4080"), fg_max("NVIDIA GeForce RTX 3060 Ti"), fg_max("NVIDIA GeForce RTX 5090"), fg_max("AMD Radeon")), (2, 0, 4, 0));
+        let g2 = GameSettings { dlss: 2, fps: 1, ..g };
+        save_game_settings(&g2).unwrap();
+        let text = std::fs::read_to_string(dir.join("victory").join("victory-settings.txt")).unwrap();
+        assert!(text.contains("VICTORY_CONTROLS=gamepad") && text.contains("VICTORY_PROMPTS=pad") && text.starts_with("# head"));
+        assert!(text.contains("VICTORY_MENU_DLSS=performance") && text.contains("VICTORY_MENU_S_RES=540") && text.contains("VICTORY_MENU_FPS=60") && text.contains("VICTORY_MENU_CONSOLE=series-s"));
+        assert!(load_game_settings() == g2);
+    }
+
+}
+
+// ---------------------------------------------------------------- renderer
+struct Hit {
+    id: &'static str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    on: bool,
+}
+struct Renderer {
+    pw: u32,
+    ph: u32,
+    ts: Transform,
+    frame: Option<Pixmap>,
+    bg: Pixmap,
+    overlay: Pixmap,
+    text: Text,
+    lights: Vec<(f32, f32, f32)>,
+    clouds: Vec<[f32; 6]>,
+    birds: Vec<[f32; 5]>,
+    hov: HashMap<&'static str, f32>,
+    hits: Vec<Hit>,
+    shown: f32,
+    toast: String,
+    toast_t: f32,
+    close_at: f32,
+    /// Controller focus (ring drawn around it) and whether to show the button hints.
+    focus: Option<&'static str>,
+    pad_hint: bool,
+    /// The last drawn sunset (with its overlay) and when it was drawn.
+    scene_cache: Option<Pixmap>,
+    scene_t: f32,
+}
+
+fn skyline(pm: &mut Pixmap, ts: Transform, x0: f32, x1: f32, min_h: f32, max_h: f32, col: Color, seed: u64, lights: Option<&mut Vec<(f32, f32, f32)>>) {
+    let mut r = Rng(seed);
+    let mut x = x0;
+    let mut spots = Vec::new();
+    let paint = solid(col);
+    while x < x1 {
+        let w = 10.0 + r.f() * 26.0;
+        let mid = 1.0 - ((x - (x0 + x1) / 2.0) / ((x1 - x0) / 2.0)).abs();
+        let h = min_h + (max_h - min_h) * (0.25 + 0.75 * r.f()) * (0.35 + 0.65 * mid);
+        fill(pm, rect_path(x, HZ - h, w, h + 1.0), &paint, ts);
+        if r.f() < 0.25 {
+            fill(pm, rect_path(x + w / 2.0 - 1.0, HZ - h - 10.0, 2.0, 10.0), &paint, ts);
+        }
+        let mut wy = HZ - h + 6.0;
+        while wy < HZ - 4.0 {
+            let mut wx = x + 3.0;
+            while wx < x + w - 3.0 {
+                if r.f() < 0.18 {
+                    spots.push((wx, wy));
+                }
+                wx += 5.0;
+            }
+            wy += 7.0;
+        }
+        x += w + r.f() * 3.0;
+    }
+    if let Some(out) = lights {
+        let lp = solid(c(130.0, 255, 196, 120));
+        for (x, y) in &spots {
+            fill(pm, rect_path(*x, *y, 2.0, 2.0), &lp, ts);
+        }
+        for _ in 0..48 {
+            if spots.is_empty() {
+                break;
+            }
+            let (x, y) = spots[(r.f() * spots.len() as f32) as usize % spots.len()];
+            out.push((x, y, r.f() * 20.0));
+        }
+    }
+}
+
+fn bez(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), p3: (f32, f32), u: f32) -> (f32, f32) {
+    let v = 1.0 - u;
+    (
+        v * v * v * p0.0 + 3.0 * v * v * u * p1.0 + 3.0 * v * u * u * p2.0 + u * u * u * p3.0,
+        v * v * v * p0.1 + 3.0 * v * v * u * p1.1 + 3.0 * v * u * u * p2.1 + u * u * u * p3.1,
+    )
+}
+
+fn palm(pm: &mut Pixmap, ts: Transform, bx: f32, by: f32, h: f32, lean: f32, s: f32, t: f32, ph: f32, col: Color) {
+    let paint = solid(col);
+    let sway = (t * 0.9 + ph).sin() * 6.0 * s;
+    let top = (bx + lean + sway, by - h);
+    let p0 = (bx, by);
+    let c1 = (bx + lean * 0.1, by - h * 0.45);
+    let c2 = (bx + lean * 0.75 + sway * 0.5, by - h * 0.8);
+    let n = 24;
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    for i in 0..=n {
+        let u = i as f32 / n as f32;
+        let p = bez(p0, c1, c2, top, u);
+        let q = bez(p0, c1, c2, top, (u + 0.01).min(1.0));
+        let r = bez(p0, c1, c2, top, (u - 0.01).max(0.0));
+        let (dx, dy) = (q.0 - r.0, q.1 - r.1);
+        let l = (dx * dx + dy * dy).sqrt().max(0.0001);
+        let (nx, ny) = (-dy / l, dx / l);
+        let w = (14.0 - 8.0 * u) * s;
+        left.push((p.0 + nx * w / 2.0, p.1 + ny * w / 2.0));
+        right.push((p.0 - nx * w / 2.0, p.1 - ny * w / 2.0));
+    }
+    right.reverse();
+    left.extend(right);
+    fill(pm, poly(&left), &paint, ts);
+    let angs = [-190.0f32, -170.0, -145.0, -118.0, -95.0, -70.0, -40.0, -12.0, 10.0];
+    for (k, a0) in angs.iter().enumerate() {
+        let a = (a0 + (t * 1.3 + ph + k as f32).sin() * 3.0).to_radians();
+        let len = (110.0 + (k % 3) as f32 * 18.0) * s;
+        let wid = 12.0 * s;
+        let n = 16;
+        let mut l = Vec::new();
+        let mut r = Vec::new();
+        for i in 0..=n {
+            let u = i as f32 / n as f32;
+            let x = top.0 + a.cos() * len * u;
+            let y = top.1 + a.sin() * len * u * 0.6 + len * 0.55 * u * u;
+            let dx = a.cos() * len;
+            let dy = a.sin() * len * 0.6 + 2.0 * len * 0.55 * u;
+            let ll = (dx * dx + dy * dy).sqrt().max(0.0001);
+            let (nx, ny) = (-dy / ll, dx / ll);
+            let w = wid * (std::f32::consts::PI * (u * 1.15).min(1.0)).sin() * (1.0 - u * 0.3);
+            l.push((x + nx * w, y + ny * w));
+            r.push((x - nx * w * 0.5, y - ny * w * 0.5));
+        }
+        r.reverse();
+        l.extend(r);
+        fill(pm, poly(&l), &paint, ts);
+    }
+    fill(pm, PathBuilder::from_oval(Rect::from_xywh(top.0 - 9.0 * s, top.1 - 7.0 * s, 18.0 * s, 14.0 * s).unwrap()), &paint, ts);
+}
+
+impl Renderer {
+    fn new(pw: u32, ph: u32) -> Renderer {
+        let ts = Transform::from_scale(pw as f32 / W, ph as f32 / H);
+        let mut rng = Rng(0x9E3779B97F4A7C15);
+        // static background: sky, stars, sea, haze, skyline
+        let mut bg = Pixmap::new(pw, ph).unwrap();
+        fill(&mut bg, rect_path(0.0, 0.0, W, HZ + 1.0), &lin(0.0, 0.0, 0.0, HZ, &[
+            (0.0, c(255.0, 7, 9, 26)), (0.38, c(255.0, 34, 20, 66)), (0.68, c(255.0, 120, 38, 92)),
+            (0.9, c(255.0, 236, 104, 84)), (1.0, c(255.0, 255, 176, 112)),
+        ]), ts);
+        for _ in 0..150 {
+            let x = rng.f() * W;
+            let y = rng.f() * HZ * 0.55;
+            let a = 40.0 + 140.0 * rng.f() * (1.0 - y / (HZ * 0.55));
+            let s = 0.5 + rng.f() * 1.1;
+            fill(&mut bg, PathBuilder::from_circle(x, y, s / 2.0), &solid(c(a, 255, 255, 255)), ts);
+        }
+        fill(&mut bg, rect_path(0.0, HZ, W, H - HZ), &lin(0.0, HZ, 0.0, H, &[(0.0, c(255.0, 70, 26, 64)), (1.0, c(255.0, 5, 5, 14))]), ts);
+        fill(&mut bg, rect_path(0.0, HZ - 40.0, W, 40.0), &lin(0.0, HZ - 40.0, 0.0, HZ, &[(0.0, c(0.0, 255, 160, 110)), (1.0, c(90.0, 255, 170, 120))]), ts);
+        let mut lights = Vec::new();
+        skyline(&mut bg, ts, 150.0, 640.0, 30.0, 80.0, c(255.0, 64, 30, 66), 3, None);
+        skyline(&mut bg, ts, 120.0, 600.0, 18.0, 120.0, c(255.0, 22, 12, 34), 7, Some(&mut lights));
+
+        // overlay: readability shades and a vignette
+        let mut overlay = Pixmap::new(pw, ph).unwrap();
+        fill(&mut overlay, rect_path(0.0, 0.0, 680.0, H), &lin(0.0, 0.0, 680.0, 0.0, &[(0.0, c(215.0, 6, 5, 14)), (1.0, c(0.0, 6, 5, 14))]), ts);
+        fill(&mut overlay, rect_path(0.0, H - 210.0, W, 210.0), &lin(0.0, H - 210.0, 0.0, H, &[(0.0, c(0.0, 4, 4, 10)), (1.0, c(235.0, 4, 4, 10))]), ts);
+        fill(&mut overlay, rect_path(0.0, 0.0, W, 90.0), &lin(0.0, 0.0, 0.0, 90.0, &[(0.0, c(170.0, 4, 4, 10)), (1.0, c(0.0, 4, 4, 10))]), ts);
+        fill(&mut overlay, rect_path(0.0, 0.0, W, H), &glow(W / 2.0, H / 2.0, W * 0.72, H * 0.9, &[
+            (0.0, c(0.0, 0, 0, 0)), (0.62, c(0.0, 0, 0, 0)), (1.0, c(200.0, 0, 0, 0)),
+        ]), ts);
+
+        // film grain tile
+        let mut grain = Pixmap::new(256, 256).unwrap();
+        for px in grain.pixels_mut() {
+            let v = rng.f() * 255.0;
+            let a = 8.0 + rng.f() * 18.0;
+            let p = (v * a / 255.0) as u8;
+            *px = PremultipliedColorU8::from_rgba(p, p, p, a as u8).unwrap();
+        }
+        // baked into the overlay once (it used to be laid over every frame)
+        {
+            let mut gp = Paint::default();
+            gp.shader = Pattern::new(grain.as_ref(), SpreadMode::Repeat, FilterQuality::Nearest, 1.0, Transform::identity());
+            fill(&mut overlay, rect_path(0.0, 0.0, pw as f32, ph as f32), &gp, Transform::identity());
+        }
+
+        let clouds = (0..7)
+            .map(|i| {
+                let y = 150.0 + rng.f() * 190.0;
+                [rng.f() * W, y, 160.0 + rng.f() * 260.0, 8.0 + rng.f() * 14.0, 3.0 + rng.f() * 6.0, 30.0 + 40.0 * (y - 150.0) / 190.0 + i as f32]
+            })
+            .collect();
+        let birds = (0..5)
+            .map(|_| [rng.f() * W, 120.0 + rng.f() * 120.0, 10.0 + rng.f() * 12.0, rng.f() * 6.0, 4.0 + rng.f() * 3.0])
+            .collect();
+
+        Renderer {
+            pw, ph, ts, frame: Some(Pixmap::new(pw, ph).unwrap()), bg, overlay, text: Text::load(), lights, clouds, birds,
+            hov: HashMap::new(), hits: Vec::new(), shown: 0.0, toast: String::new(), toast_t: -10.0, close_at: 0.0,
+            focus: None, pad_hint: false, scene_cache: None, scene_t: -1.0,
+        }
+    }
+
+    fn hover_amount(&mut self, id: &'static str, on: bool) -> f32 {
+        let v = self.hov.entry(id).or_insert(0.0);
+        *v += ((if on { 1.0 } else { 0.0 }) - *v) * 0.2;
+        *v
+    }
+
+    fn toast(&mut self, s: &str, t: f32) {
+        self.toast = s.to_string();
+        self.toast_t = t;
+    }
+
+    fn hit_at(&self, x: f32, y: f32) -> Option<&Hit> {
+        self.hits.iter().rev().find(|h| x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h)
+    }
+
+    fn render(&mut self, t: f32, st: &Status, hover: Option<&'static str>, build: &str, set: &mut SettingsUi) -> &Pixmap {
+        let ts = self.ts;
+        let mut pm = self.frame.take().unwrap();
+        // The sunset moves slowly: redraw it at most 20 times a second and reuse it in between
+        // (the buttons and text on top still draw every frame).
+        if self.scene_cache.is_none() || t - self.scene_t >= 0.05 || t < 4.0 {
+            let mut sc = self.scene_cache.take().unwrap_or_else(|| Pixmap::new(self.pw, self.ph).unwrap());
+            sc.data_mut().copy_from_slice(self.bg.data());
+            self.scene(&mut sc, t, ts);
+            sc.draw_pixmap(0, 0, self.overlay.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            self.scene_cache = Some(sc);
+            self.scene_t = t;
+        }
+        pm.data_mut().copy_from_slice(self.scene_cache.as_ref().unwrap().data());
+        self.hits.clear();
+        self.ui(&mut pm, t, st, hover, build, ts, set);
+        // controller: a gold ring around the focused control
+        if let Some(h) = self.focus.and_then(|f| self.hits.iter().rev().find(|h| h.id == f)) {
+            let (x, y, w, hh) = (h.x, h.y, h.w, h.h);
+            let pulse = 0.65 + 0.35 * (t * 4.0).sin();
+            fill(&mut pm, rrect(x - 7.0, y - 7.0, w + 14.0, hh + 14.0, 9.0), &solid(cg(26.0 * pulse, GOLD)), ts);
+            stroke(&mut pm, rrect(x - 4.0, y - 4.0, w + 8.0, hh + 8.0, 7.0), 2.0, cg(255.0 * pulse, GOLD), ts);
+        }
+        if self.pad_hint {
+            self.pad_hints(&mut pm, ts);
+        }
+        // fade in from black, and out to black when closing
+        let mut black = 1.0 - ease((t - 0.1) / 1.4);
+        if self.close_at > 0.0 {
+            black = black.max(((t - self.close_at) / 0.6).clamp(0.0, 1.0));
+        }
+        if black > 0.0 {
+            fill(&mut pm, rect_path(0.0, 0.0, W, H), &solid(c(255.0 * black, 0, 0, 0)), ts);
+        }
+        self.frame = Some(pm);
+        self.frame.as_ref().unwrap()
+    }
+
+    fn scene(&mut self, pm: &mut Pixmap, t: f32, ts: Transform) {
+        // drifting cloud streaks
+        for cl in &self.clouds {
+            let span = W + cl[2] * 2.0;
+            let x = (cl[0] + t * cl[4]).rem_euclid(span) - cl[2];
+            fill(pm, rect_path(x, cl[1] - cl[3], cl[2], cl[3] * 2.0), &glow(x + cl[2] / 2.0, cl[1], cl[2] / 2.0, cl[3], &[
+                (0.0, c(cl[5], 255, 150, 140)), (1.0, c(0.0, 255, 150, 140)),
+            ]), ts);
+        }
+        // the sun rises a little during the intro
+        let rise = 18.0 * (1.0 - ease(t / 3.5));
+        let (sx, sy, sr) = (SUN_X, HZ - 30.0 + rise, 58.0);
+        for i in 0..9 {
+            let a = -std::f32::consts::PI + i as f32 * std::f32::consts::PI / 8.0 + (t * 0.15 + i as f32).sin() * 0.05;
+            let a2 = a + 0.07;
+            let len = 560.0;
+            let al = 10.0 + 8.0 * (t * 0.7 + i as f32 * 1.7).sin();
+            fill(pm, poly(&[(sx, sy), (sx + a.cos() * len, sy + a.sin() * len), (sx + a2.cos() * len, sy + a2.sin() * len)]), &solid(c(al, 255, 200, 150)), ts);
+        }
+        let br = 240.0 + 12.0 * (t * 1.2).sin();
+        fill(pm, rect_path(sx - br, sy - br, br * 2.0, br * 2.0), &glow(sx, sy, br, br, &[
+            (0.0, c(160.0, 255, 196, 136)), (0.35, c(60.0, 255, 140, 110)), (1.0, c(0.0, 255, 120, 110)),
+        ]), ts);
+        let disc: Vec<(f32, f32)> = (0..72)
+            .map(|i| {
+                let a = i as f32 / 72.0 * std::f32::consts::TAU;
+                (sx + a.cos() * sr, (sy + a.sin() * sr).min(HZ))
+            })
+            .collect();
+        fill(pm, poly(&disc), &lin(0.0, sy - sr, 0.0, HZ, &[(0.0, c(255.0, 255, 250, 228)), (1.0, c(255.0, 255, 150, 92))]), ts);
+
+        // city windows that switch on and off
+        for (x, y, ph) in &self.lights {
+            let v = (t * 0.9 + ph).sin();
+            if v > 0.2 {
+                fill(pm, rect_path(*x, *y, 2.0, 2.0), &solid(c(220.0 * (v - 0.2) / 0.8, 255, 214, 150)), ts);
+            }
+        }
+        // a few birds gliding past
+        for b in &self.birds {
+            let x = (b[0] + t * b[2]).rem_euclid(W + 80.0) - 40.0;
+            let y = b[1] + (t * 0.6 + b[3]).sin() * 6.0;
+            let flap = (t * 7.0 + b[3]).sin() * 0.5 + 0.5;
+            let s = b[4];
+            let mut pb = PathBuilder::new();
+            pb.move_to(x - s, y - s * 0.3 - flap * s * 0.5);
+            pb.line_to(x, y);
+            pb.line_to(x + s, y - s * 0.3 - flap * s * 0.5);
+            stroke(pm, pb.finish(), 1.5, c(170.0, 20, 12, 30), ts);
+        }
+        // the sun's glitter on the water
+        for i in 0..34 {
+            let d = i as f32 / 33.0;
+            let y = HZ + 3.0 + d * d * (H - HZ - 10.0) + d * 8.0;
+            let w = 26.0 + d * 120.0 + (t * 2.2 + i as f32 * 1.3).sin() * (8.0 + d * 26.0);
+            let off = (t * 1.4 + i as f32 * 0.7).sin() * (4.0 + d * 18.0);
+            let a = (1.0 - d) * 190.0 + 20.0;
+            fill(pm, rect_path(SUN_X - w / 2.0 + off, y, w, 1.2 + d * 2.2), &solid(c(a, 255, (190.0 - d * 60.0) as u8, (130.0 - d * 40.0) as u8)), ts);
+        }
+        for i in 0..16 {
+            let d = (i as f32 + (t * 0.08).rem_euclid(1.0)) / 16.0;
+            let y = HZ + 6.0 + d * d * (H - HZ);
+            let x0 = (i as f32 * 97.0 + t * 10.0).rem_euclid(W);
+            line(pm, x0, y, x0 + 60.0 + d * 160.0, y, 1.0, c(10.0 + 40.0 * d, 255, 150, 170), ts);
+        }
+        line(pm, 0.0, HZ, W, HZ, 1.2, c(150.0, 255, 190, 140), ts);
+        // palms: a tiny island on the horizon, two big ones in the foreground
+        palm(pm, ts, 690.0, HZ + 1.0, 64.0, 5.0, 0.26, t, 1.0, c(255.0, 30, 14, 40));
+        palm(pm, ts, 708.0, HZ + 1.0, 52.0, -6.0, 0.22, t, 3.0, c(255.0, 30, 14, 40));
+        fill(pm, PathBuilder::from_oval(Rect::from_xywh(668.0, HZ - 3.0, 62.0, 8.0).unwrap()), &solid(c(255.0, 30, 14, 40)), ts);
+        palm(pm, ts, 975.0, H + 20.0, 460.0, -70.0, 1.15, t, 0.0, c(255.0, 6, 4, 12));
+        palm(pm, ts, 1050.0, H + 20.0, 360.0, -25.0, 0.95, t, 2.0, c(255.0, 6, 4, 12));
+        // lens flare ghosts along the line from the sun through the frame
+        let (vx, vy) = (520.0 - sx, 300.0 - sy);
+        let ghosts = [(0.35f32, 10.0f32, (255u8, 210u8, 150u8), 34.0f32), (0.62, 26.0, (120, 220, 255), 18.0), (0.9, 16.0, (255, 160, 200), 26.0), (1.25, 42.0, (255, 200, 140), 14.0), (1.6, 22.0, (140, 255, 220), 20.0)];
+        for (k, (f, r, col, a)) in ghosts.iter().enumerate() {
+            let (gx, gy) = (sx + vx * f, sy + vy * f);
+            let a = a * (0.75 + 0.25 * (t * 0.8 + k as f32).sin());
+            let hex: Vec<(f32, f32)> = (0..6).map(|i| {
+                let an = i as f32 / 6.0 * std::f32::consts::TAU + 0.3;
+                (gx + an.cos() * r, gy + an.sin() * r)
+            }).collect();
+            fill(pm, poly(&hex), &glow(gx, gy, *r, *r, &[(0.0, c(a * 0.4, col.0, col.1, col.2)), (1.0, c(a, col.0, col.1, col.2))]), ts);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seg(&mut self, pm: &mut Pixmap, ts: Transform, x: f32, y: f32, w: f32, opts: &[(&'static str, &str)], sel: usize, on: bool, hover: Option<&'static str>, a: f32) {
+        let h = 34.0;
+        let cw = w / opts.len() as f32;
+        let k = if on { 1.0 } else { 0.35 };
+        fill(pm, rrect(x, y, w, h, 3.0), &solid(c(16.0 * a, 255, 255, 255)), ts);
+        stroke(pm, rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 3.0), 1.0, c(46.0 * a * k, 255, 255, 255), ts);
+        for (i, (id, label)) in opts.iter().enumerate() {
+            let cx = x + i as f32 * cw;
+            let hv = self.hover_amount(id, hover == Some(*id) && on);
+            if i == sel {
+                fill(pm, rrect(cx + 3.0, y + 3.0, cw - 6.0, h - 6.0, 2.0), &lin(0.0, y, 0.0, y + h, &[(0.0, cg(240.0 * a * k, (255, 222, 150))), (1.0, cg(240.0 * a * k, (236, 172, 88)))]), ts);
+            } else if hv > 0.02 {
+                fill(pm, rrect(cx + 3.0, y + 3.0, cw - 6.0, h - 6.0, 2.0), &solid(c(28.0 * hv * a, 255, 255, 255)), ts);
+            }
+            let sh = self.text.shape(F::Bold, label, 11.0, 2.0);
+            let col = if i == sel { cg(255.0 * a * k.max(0.6), INK) } else { c(215.0 * a * k, 255, 255, 255) };
+            draw_shape(pm, &sh, cx + (cw - sh.width) / 2.0, y + 21.5, &solid(col), ts);
+            self.hits.push(Hit { id, x: cx, y, w: cw, h, on });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stepper(&mut self, pm: &mut Pixmap, ts: Transform, x: f32, y: f32, w: f32, prev: &'static str, next: &'static str, value: &str, on: bool, hover: Option<&'static str>, a: f32) {
+        let h = 34.0;
+        let k = if on { 1.0 } else { 0.35 };
+        fill(pm, rrect(x, y, w, h, 3.0), &solid(c(16.0 * a, 255, 255, 255)), ts);
+        stroke(pm, rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 3.0), 1.0, c(46.0 * a * k, 255, 255, 255), ts);
+        for (id, bx, left) in [(prev, x, true), (next, x + w - 42.0, false)] {
+            let hv = self.hover_amount(id, hover == Some(id) && on);
+            if hv > 0.02 {
+                fill(pm, rrect(bx + 3.0, y + 3.0, 36.0, h - 6.0, 2.0), &solid(c(30.0 * hv * a, 255, 255, 255)), ts);
+            }
+            let cx = bx + 21.0;
+            let mut pb = PathBuilder::new();
+            if left {
+                pb.move_to(cx + 3.0, y + 11.0);
+                pb.line_to(cx - 3.0, y + 17.0);
+                pb.line_to(cx + 3.0, y + 23.0);
+            } else {
+                pb.move_to(cx - 3.0, y + 11.0);
+                pb.line_to(cx + 3.0, y + 17.0);
+                pb.line_to(cx - 3.0, y + 23.0);
+            }
+            stroke(pm, pb.finish(), 1.8, c((180.0 + 75.0 * hv) * a * k, 255, 255, 255), ts);
+            self.hits.push(Hit { id, x: bx, y, w: 42.0, h, on });
+        }
+        let sh = self.text.shape(F::Bold, value, 13.0, 1.4);
+        draw_shape(pm, &sh, x + (w - sh.width) / 2.0, y + 22.0, &solid(c(240.0 * a * k, 255, 255, 255)), ts);
+    }
+
+    fn drawer(&mut self, pm: &mut Pixmap, hover: Option<&'static str>, set: &mut SettingsUi, ts: Transform) {
+        let target = if set.open { 1.0 } else { 0.0 };
+        set.anim += (target - set.anim) * 0.2;
+        if !set.open && set.anim < 0.004 {
+            set.anim = 0.0;
+            return;
+        }
+        let e = set.anim;
+        fill(pm, rect_path(0.0, 0.0, W, H), &solid(c(150.0 * e, 0, 0, 0)), ts);
+        if set.open {
+            // below the top bar, so minimize, close and dragging still work
+            self.hits.push(Hit { id: "set_dim", x: 0.0, y: 56.0, w: W, h: H - 56.0, on: true });
+        }
+        let pw = 460.0;
+        let x0 = W - pw * e;
+        fill(pm, rect_path(x0, 0.0, pw, H), &lin(x0, 0.0, x0 + pw, 0.0, &[(0.0, c(246.0, 14, 12, 28)), (1.0, c(250.0, 8, 7, 18))]), ts);
+        line(pm, x0, 0.0, x0, H, 1.2, cg(140.0 * e, GOLD), ts);
+        self.hits.push(Hit { id: "set_panel", x: x0, y: 0.0, w: pw, h: H, on: false });
+        let a = e;
+        let ix = x0 + 36.0;
+        let iw = pw - 72.0;
+        let head = self.text.shape(F::Heavy, "SETTINGS", 34.0, 2.0);
+        draw_shape(pm, &head, ix, 84.0, &solid(c(255.0 * a, 255, 255, 255)), ts);
+        let sub = self.text.shape(F::Ui, "Same as the F1 menu in game. Used the next time you play.", 13.0, 0.2);
+        draw_shape(pm, &sub, ix, 108.0, &solid(c(200.0 * a, 196, 192, 214)), ts);
+        let hx = self.hover_amount("set_close", hover == Some("set_close"));
+        let (cx, cy) = (x0 + pw - 50.0, 62.0);
+        if hx > 0.02 {
+            fill(pm, rrect(cx - 16.0, cy - 15.0, 32.0, 30.0, 4.0), &solid(c(40.0 * hx, 255, 255, 255)), ts);
+        }
+        line(pm, cx - 6.0, cy - 6.0, cx + 6.0, cy + 6.0, 1.6, c(230.0 * a, 255, 255, 255), ts);
+        line(pm, cx + 6.0, cy - 6.0, cx - 6.0, cy + 6.0, 1.6, c(230.0 * a, 255, 255, 255), ts);
+        self.hits.push(Hit { id: "set_close", x: cx - 16.0, y: cy - 15.0, w: 32.0, h: 30.0, on: true });
+
+        let d = set.g_draft.clone();
+        let label = |s: &mut Self, pm: &mut Pixmap, txt: &str, y: f32, right: &str| {
+            let l = s.text.shape(F::Bold, txt, 10.0, 2.4);
+            draw_shape(pm, &l, ix, y + 13.0, &solid(cg(220.0 * a, GOLD)), ts);
+            if !right.is_empty() {
+                let r = s.text.shape(F::Ui, right, 11.5, 0.6);
+                draw_shape(pm, &r, ix + iw - r.width, y + 13.0, &solid(c(170.0 * a, 196, 192, 214)), ts);
+            }
+        };
+        let mut y = 128.0;
+        let step = 56.0;
+        label(self, pm, "CONSOLE", y, if d.series_x { "More detail, needs more video memory" } else { "Lighter, best for 8 GB cards" });
+        self.seg(pm, ts, ix, y + 22.0, iw, &[("g_s", "SERIES S"), ("g_x", "SERIES X")], if d.series_x { 1 } else { 0 }, true, hover, a);
+        y += step;
+        let (_, dl) = GDLSS[d.dlss];
+        let inside = if d.series_x { String::new() } else { match GDLSS[d.dlss].0 { "performance" => "960 x 540 inside".into(), "balanced" => "1113 x 626 inside".into(), "quality" => "1280 x 720 inside".into(), _ => "game's own upscaler".into() } };
+        label(self, pm, "DLSS", y, &inside);
+        self.stepper(pm, ts, ix, y + 22.0, iw, "g_dlss_prev", "g_dlss_next", dl, true, hover, a);
+        y += step;
+        // Frame generation: only cards that can run it get the choice
+        let fgm = set.fg_max;
+        let fg_ok = fgm > 0 && GDLSS[d.dlss].0 != "off" && GDLSS[d.dlss].0 != "dlaa";
+        let fg_note = if fgm == 0 { "Needs an RTX 40 or newer".to_string() } else if !fg_ok { "Needs DLSS on (not DLAA)".to_string() } else { set.gpu.trim_start_matches("NVIDIA ").trim_start_matches("GeForce ").to_string() };
+        label(self, pm, "FRAME GENERATION", y, &fg_note);
+        let fg_sel = |v: u32| if v == 0 { 0 } else { (v - 1) as usize };
+        if fgm >= 4 {
+            self.seg(pm, ts, ix, y + 22.0, iw, &[("g_fg_0", "OFF"), ("g_fg_2", "2X"), ("g_fg_3", "3X"), ("g_fg_4", "4X")], fg_sel(d.fg), fg_ok, hover, a);
+        } else {
+            self.seg(pm, ts, ix, y + 22.0, iw, &[("g_fg_0", "OFF"), ("g_fg_2", "ON")], if d.fg > 0 && fg_ok { 1 } else { 0 }, fg_ok, hover, a);
+        }
+        y += step;
+        label(self, pm, "OUTPUT SIZE", y, "");
+        self.seg(pm, ts, ix, y + 22.0, iw, &[("g_res_0", "1440P"), ("g_res_1", "1080P TO 1440P"), ("g_res_2", "4K")], d.res, true, hover, a);
+        y += step;
+        label(self, pm, "FPS CAP", y, "");
+        self.seg(pm, ts, ix, y + 22.0, iw, &[("g_fps_0", "30"), ("g_fps_1", "60"), ("g_fps_2", "120"), ("g_fps_3", "NO CAP")], d.fps, true, hover, a);
+        y += step;
+        // the launcher itself (this PC)
+        let l = set.l_draft;
+        line(pm, ix, y + 2.0, ix + iw, y + 2.0, 1.0, c(30.0 * a, 255, 255, 255), ts);
+        y += 8.0;
+        label(self, pm, "WHEN CLOSED", y, if l.close_to_tray { "Sits by the clock, uses almost nothing" } else { "" });
+        self.seg(pm, ts, ix, y + 22.0, iw, &[("l_close_0", "QUIT"), ("l_close_1", "HIDE IN TRAY")], l.close_to_tray as usize, true, hover, a);
+        y += step;
+        label(self, pm, "WHILE PLAYING", y, if l.hide_playing { "Comes back when the game closes" } else { "" });
+        self.seg(pm, ts, ix, y + 22.0, iw, &[("l_play_0", "STAY OPEN"), ("l_play_1", "HIDE IN TRAY")], l.hide_playing as usize, true, hover, a);
+
+        let by = 548.0;
+        let bw = (iw - 12.0) / 2.0;
+        let changed = set.g_draft != set.g_saved || set.l_draft != set.l_saved;
+        self.button_gold(pm, ts, "set_save", ix, by, bw, 38.0, if changed { "SAVE CHANGES" } else { "SAVE" }, true, hover, a);
+        self.button_ghost(pm, ts, "set_cancel", ix + bw + 12.0, by, bw, 38.0, "CANCEL", true, hover, a);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn button_gold(&mut self, pm: &mut Pixmap, ts: Transform, id: &'static str, x: f32, y: f32, w: f32, h: f32, label: &str, on: bool, hover: Option<&'static str>, a: f32) {
+        let hs = self.hover_amount(id, hover == Some(id) && on);
+        let a = a * if on { 1.0 } else { 0.45 };
+        fill(pm, rrect(x, y, w, h, 3.0), &lin(0.0, y, 0.0, y + h, &[(0.0, cg(255.0 * a, (255, (222.0 + 14.0 * hs) as u8, (150.0 + 40.0 * hs) as u8))), (1.0, cg(255.0 * a, (236, (172.0 + 30.0 * hs) as u8, 88)))]), ts);
+        let st = self.text.shape(F::Bold, label, 12.0, 2.2);
+        draw_shape(pm, &st, x + (w - st.width) / 2.0, y + h / 2.0 + 5.0, &solid(cg(255.0 * a, INK)), ts);
+        self.hits.push(Hit { id, x, y, w, h, on });
+    }
+
+    /// First start: nothing works until the game folder is chosen.
+    fn game_gate(&mut self, pm: &mut Pixmap, t: f32, hover: Option<&'static str>, ts: Transform) {
+        fill(pm, rect_path(0.0, 64.0, W, H - 64.0), &solid(c(215.0, 4, 3, 12)), ts);
+        fill(pm, rect_path(0.0, 0.0, W, 64.0), &solid(c(120.0, 4, 3, 12)), ts);
+        // The top bar stays usable (drag, minimize, close); the rest waits for the folder.
+        self.hits.push(Hit { id: "gate_dim", x: 0.0, y: 64.0, w: W, h: H - 64.0, on: false });
+        let (bw, bh) = (560.0, 250.0);
+        let (bx, by) = ((W - bw) / 2.0, (H - bh) / 2.0);
+        fill(pm, rrect(bx, by, bw, bh, 6.0), &lin(0.0, by, 0.0, by + bh, &[(0.0, c(255.0, 20, 16, 38)), (1.0, c(255.0, 10, 8, 22))]), ts);
+        stroke(pm, rrect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 6.0), 1.0, cg(160.0, GOLD), ts);
+        let head = self.text.shape(F::Heavy, "WELCOME TO PROJECT MK", 28.0, 1.6);
+        draw_shape(pm, &head, bx + (bw - head.width) / 2.0, by + 62.0, &solid(c(255.0, 255, 255, 255)), ts);
+        for (k, l) in ["First, show the launcher where your game is:", "the folder with game_scarlett_master.exe in it.", "It is only read, never changed."].iter().enumerate() {
+            let s = self.text.shape(F::Ui, l, 14.0, 0.2);
+            draw_shape(pm, &s, bx + (bw - s.width) / 2.0, by + 100.0 + k as f32 * 22.0, &solid(c(220.0, 196, 192, 214)), ts);
+        }
+        let pulse = 0.5 + 0.5 * (t * 2.6).sin();
+        let (pw, ph) = (260.0, 46.0);
+        let (px, py) = (bx + (bw - pw) / 2.0, by + bh - 78.0);
+        for j in [2.0f32, 1.0] {
+            let g = j * (2.0 + 2.0 * pulse);
+            fill(pm, rrect(px - g, py - g, pw + 2.0 * g, ph + 2.0 * g, 3.0 + g), &solid(cg(18.0, GOLD)), ts);
+        }
+        self.button_gold(pm, ts, "game_pick", px, py, pw, ph, "CHOOSE GAME FOLDER", true, hover, 1.0);
+        // X: close this box for now (it comes back next start until a folder is chosen)
+        let hx = self.hover_amount("gate_later", hover == Some("gate_later"));
+        let (cx, cy) = (bx + bw - 30.0, by + 28.0);
+        if hx > 0.02 {
+            fill(pm, rrect(cx - 16.0, cy - 15.0, 32.0, 30.0, 4.0), &solid(c(40.0 * hx, 255, 255, 255)), ts);
+        }
+        line(pm, cx - 6.0, cy - 6.0, cx + 6.0, cy + 6.0, 1.6, c(230.0, 255, 255, 255), ts);
+        line(pm, cx + 6.0, cy - 6.0, cx - 6.0, cy + 6.0, 1.6, c(230.0, 255, 255, 255), ts);
+        self.hits.push(Hit { id: "gate_later", x: cx - 16.0, y: cy - 15.0, w: 32.0, h: 30.0, on: true });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn button_ghost(&mut self, pm: &mut Pixmap, ts: Transform, id: &'static str, x: f32, y: f32, w: f32, h: f32, label: &str, on: bool, hover: Option<&'static str>, a: f32) {
+        let hv = self.hover_amount(id, hover == Some(id) && on);
+        let k = if on { 1.0 } else { 0.4 };
+        fill(pm, rrect(x, y, w, h, 3.0), &solid(c((14.0 + 34.0 * hv) * a, 255, 255, 255)), ts);
+        let bc = (lerp(255.0, GOLD.0 as f32, hv) as u8, lerp(255.0, GOLD.1 as f32, hv) as u8, lerp(255.0, GOLD.2 as f32, hv) as u8);
+        stroke(pm, rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 3.0), 1.0, c((60.0 + 170.0 * hv) * a * k, bc.0, bc.1, bc.2), ts);
+        let sh = self.text.shape(F::Bold, label, 11.5, 2.2);
+        draw_shape(pm, &sh, x + (w - sh.width) / 2.0, y + h / 2.0 + 4.2, &solid(c(235.0 * a * k, 255, 255, 255)), ts);
+        self.hits.push(Hit { id, x, y, w, h, on });
+    }
+
+    /// Controller button hints along the top, left of the window buttons.
+    fn pad_hints(&mut self, pm: &mut Pixmap, ts: Transform) {
+        // (button, its colour, what it does), right to left
+        let items: [(&str, (u8, u8, u8), &str); 5] = [
+            ("Y", (236, 196, 60), "SETTINGS"),
+            ("RB", (150, 146, 170), ""),
+            ("LB", (150, 146, 170), "PAGES"),
+            ("B", (220, 70, 70), "BACK"),
+            ("A", (90, 190, 70), "SELECT"),
+        ];
+        let mut x = W - 124.0;
+        let y = 31.0;
+        for (btn, col, label) in items {
+            if !label.is_empty() {
+                let l = self.text.shape(F::Bold, label, 10.0, 1.8);
+                x -= l.width;
+                draw_shape(pm, &l, x, y + 4.0, &solid(c(210.0, 220, 216, 236)), ts);
+                x -= 8.0;
+            }
+            let b = self.text.shape(F::Bold, btn, 10.0, 0.5);
+            if btn.len() == 1 {
+                x -= 18.0;
+                fill(pm, PathBuilder::from_circle(x + 9.0, y, 9.0), &solid(c(255.0, col.0, col.1, col.2)), ts);
+                draw_shape(pm, &b, x + 9.0 - b.width / 2.0, y + 3.8, &solid(c(255.0, 12, 10, 22)), ts);
+            } else {
+                let w = b.width + 12.0;
+                x -= w;
+                fill(pm, rrect(x, y - 8.0, w, 16.0, 4.0), &solid(c(255.0, col.0, col.1, col.2)), ts);
+                draw_shape(pm, &b, x + 6.0, y + 3.8, &solid(c(255.0, 12, 10, 22)), ts);
+            }
+            x -= if label.is_empty() { 4.0 } else { 18.0 };
+        }
+    }
+
+    /// ADD A BUILD panel: a box for the GitHub link, PASTE, and ADD BUILD.
+    #[allow(clippy::too_many_arguments)]
+    fn add_drawer(&mut self, pm: &mut Pixmap, t: f32, st: &Status, hover: Option<&'static str>, set: &mut SettingsUi, ts: Transform) {
+        let target = if set.add_open { 1.0 } else { 0.0 };
+        set.add_anim += (target - set.add_anim) * 0.2;
+        if !set.add_open && set.add_anim < 0.004 {
+            set.add_anim = 0.0;
+            return;
+        }
+        let a = set.add_anim;
+        fill(pm, rect_path(0.0, 0.0, W, H), &solid(c(150.0 * a, 0, 0, 0)), ts);
+        if set.add_open {
+            self.hits.push(Hit { id: "add_dim", x: 0.0, y: 56.0, w: W, h: H - 56.0, on: true });
+        }
+        let pw = 520.0;
+        let x0 = W - pw * a;
+        fill(pm, rect_path(x0, 0.0, pw, H), &lin(x0, 0.0, x0 + pw, 0.0, &[(0.0, c(246.0, 14, 12, 28)), (1.0, c(250.0, 8, 7, 18))]), ts);
+        line(pm, x0, 0.0, x0, H, 1.2, cg(140.0 * a, GOLD), ts);
+        self.hits.push(Hit { id: "add_panel", x: x0, y: 0.0, w: pw, h: H, on: false });
+        let ix = x0 + 36.0;
+        let iw = pw - 72.0;
+        let head = self.text.shape(F::Heavy, "ADD A BUILD", 34.0, 2.0);
+        draw_shape(pm, &head, ix, 84.0, &solid(c(255.0 * a, 255, 255, 255)), ts);
+        let sub = self.text.shape(F::Ui, "Paste the GitHub link of a VIctory build.", 13.0, 0.2);
+        draw_shape(pm, &sub, ix, 108.0, &solid(c(200.0 * a, 196, 192, 214)), ts);
+        let hx = self.hover_amount("add_close", hover == Some("add_close"));
+        let (cx, cy) = (x0 + pw - 50.0, 62.0);
+        if hx > 0.02 {
+            fill(pm, rrect(cx - 16.0, cy - 15.0, 32.0, 30.0, 4.0), &solid(c(40.0 * hx, 255, 255, 255)), ts);
+        }
+        line(pm, cx - 6.0, cy - 6.0, cx + 6.0, cy + 6.0, 1.6, c(230.0 * a, 255, 255, 255), ts);
+        line(pm, cx + 6.0, cy - 6.0, cx - 6.0, cy + 6.0, 1.6, c(230.0 * a, 255, 255, 255), ts);
+        self.hits.push(Hit { id: "add_close", x: cx - 16.0, y: cy - 15.0, w: 32.0, h: 30.0, on: true });
+
+        // the link box
+        let y = 146.0;
+        let lb = self.text.shape(F::Bold, "GITHUB LINK", 10.0, 2.4);
+        draw_shape(pm, &lb, ix, y + 13.0, &solid(cg(220.0 * a, GOLD)), ts);
+        let (fy, fh) = (y + 24.0, 46.0);
+        let link = repo_link(&set.add_text);
+        let bad = !set.add_text.trim().is_empty() && link.is_none();
+        let edge = if bad { c(220.0 * a, 255, 86, 96) } else if link.is_some() { c(220.0 * a, 70, 235, 140) } else { cg(150.0 * a, GOLD) };
+        fill(pm, rrect(ix, fy, iw - 92.0, fh, 4.0), &solid(c(220.0 * a, 6, 5, 14)), ts);
+        stroke(pm, rrect(ix + 0.5, fy + 0.5, iw - 93.0, fh - 1.0, 4.0), 1.2, edge, ts);
+        self.hits.push(Hit { id: "add_field", x: ix, y: fy, w: iw - 92.0, h: fh, on: false });
+        let room = iw - 92.0 - 32.0;
+        let (txt, col) = if set.add_text.is_empty() { ("https://github.com/owner/repo".to_string(), c(110.0 * a, 196, 192, 214)) } else { (set.add_text.clone(), c(245.0 * a, 255, 255, 255)) };
+        // long links show their end, where the typing happens
+        let mut shown = txt.clone();
+        let mut sh = self.text.shape(F::Ui, &shown, 15.0, 0.1);
+        while sh.width > room && shown.chars().count() > 4 {
+            shown = format!("...{}", shown.chars().skip(4).collect::<String>().trim_start_matches("..."));
+            sh = self.text.shape(F::Ui, &shown, 15.0, 0.1);
+        }
+        draw_shape(pm, &sh, ix + 16.0, fy + 29.0, &solid(col), ts);
+        if set.add_open && (t * 2.0).fract() < 0.55 {
+            let kx = ix + 16.0 + if set.add_text.is_empty() { 0.0 } else { sh.width + 2.0 };
+            line(pm, kx, fy + 13.0, kx, fy + fh - 13.0, 1.6, cg(255.0 * a, GOLD), ts);
+        }
+        self.button_ghost(pm, ts, "add_paste", ix + iw - 82.0, fy, 82.0, fh, "PASTE", true, hover, a);
+        let msg = match (&link, bad) {
+            (Some((_, o, r)), _) => format!("{o}/{r} will be downloaded as source and built here."),
+            (None, true) => "That is not a GitHub repo link.".to_string(),
+            _ => "Type it, paste it, or press PASTE.".to_string(),
+        };
+        let ms = self.text.shape(F::Ui, &msg, 12.5, 0.1);
+        let mcol = if bad { c(220.0 * a, 255, 140, 146) } else { c(190.0 * a, 196, 192, 214) };
+        draw_shape(pm, &ms, ix, fy + fh + 24.0, &solid(mcol), ts);
+
+        // what happens next, in short
+        let mut yy = fy + fh + 70.0;
+        let hd = self.text.shape(F::Bold, "WHAT HAPPENS", 10.0, 2.4);
+        draw_shape(pm, &hd, ix, yy, &solid(cg(200.0 * a, GOLD)), ts);
+        yy += 10.0;
+        for l in [
+            "It gets its own folder in Repos, with a copy of your saves.",
+            "It is built from its source code. That takes 10 to 20 minutes.",
+            "Its card shows the progress. Your game files are never changed.",
+        ] {
+            yy += 26.0;
+            fill(pm, PathBuilder::from_circle(ix + 4.0, yy - 4.5, 2.5), &solid(cg(200.0 * a, GOLD)), ts);
+            let s = self.text.shape(F::Ui, l, 13.0, 0.1);
+            draw_shape(pm, &s, ix + 16.0, yy, &solid(c(220.0 * a, 220, 216, 236)), ts);
+        }
+
+        let by = 548.0;
+        let bw = (iw - 12.0) / 2.0;
+        let busy = st.adding.as_ref().is_some_and(|r| repo_busy(&r.state)) || st.repos.iter().any(|r| repo_busy(&r.state));
+        self.button_gold(pm, ts, "add_go", ix, by, bw, 38.0, "ADD BUILD", link.is_some() && !busy, hover, a);
+        self.button_ghost(pm, ts, "add_cancel", ix + bw + 12.0, by, bw, 38.0, "CANCEL", true, hover, a);
+    }
+
+    /// WHAT'S NEW panel: the changes waiting for one build, with UPDATE.
+    #[allow(clippy::too_many_arguments)]
+    fn news_drawer(&mut self, pm: &mut Pixmap, st: &Status, hover: Option<&'static str>, set: &mut SettingsUi, ts: Transform) {
+        let target = if set.news_open { 1.0 } else { 0.0 };
+        set.news_anim += (target - set.news_anim) * 0.2;
+        if !set.news_open && set.news_anim < 0.004 {
+            set.news_anim = 0.0;
+            return;
+        }
+        let a = set.news_anim;
+        fill(pm, rect_path(0.0, 0.0, W, H), &solid(c(150.0 * a, 0, 0, 0)), ts);
+        if set.news_open {
+            self.hits.push(Hit { id: "news_dim", x: 0.0, y: 56.0, w: W, h: H - 56.0, on: true });
+        }
+        let pw = 520.0;
+        let x0 = W - pw * a;
+        fill(pm, rect_path(x0, 0.0, pw, H), &lin(x0, 0.0, x0 + pw, 0.0, &[(0.0, c(246.0, 14, 12, 28)), (1.0, c(250.0, 8, 7, 18))]), ts);
+        line(pm, x0, 0.0, x0, H, 1.2, cg(140.0 * a, GOLD), ts);
+        self.hits.push(Hit { id: "news_panel", x: x0, y: 0.0, w: pw, h: H, on: false });
+        let ix = x0 + 36.0;
+        let iw = pw - 72.0;
+        let row = st.repos.get(set.news_idx).cloned().unwrap_or_default();
+        let head = self.text.shape(F::Heavy, "WHAT'S NEW", 34.0, 2.0);
+        draw_shape(pm, &head, ix, 84.0, &solid(c(255.0 * a, 255, 255, 255)), ts);
+        let sub = format!("{}: {} change{} waiting. Newest first.", row.name, row.count, if row.count == 1 { "" } else { "s" });
+        let sub = self.text.shape(F::Ui, &sub, 13.0, 0.2);
+        draw_shape(pm, &sub, ix, 108.0, &solid(c(200.0 * a, 196, 192, 214)), ts);
+        let hx = self.hover_amount("news_close", hover == Some("news_close"));
+        let (cx, cy) = (x0 + pw - 50.0, 62.0);
+        if hx > 0.02 {
+            fill(pm, rrect(cx - 16.0, cy - 15.0, 32.0, 30.0, 4.0), &solid(c(40.0 * hx, 255, 255, 255)), ts);
+        }
+        line(pm, cx - 6.0, cy - 6.0, cx + 6.0, cy + 6.0, 1.6, c(230.0 * a, 255, 255, 255), ts);
+        line(pm, cx + 6.0, cy - 6.0, cx - 6.0, cy + 6.0, 1.6, c(230.0 * a, 255, 255, 255), ts);
+        self.hits.push(Hit { id: "news_close", x: cx - 16.0, y: cy - 15.0, w: 32.0, h: 30.0, on: true });
+        let mut y = 136.0;
+        if set.news_lines.is_empty() {
+            let s = self.text.shape(F::Ui, "No list yet. Press CHECK FOR UPDATES on the Builds page.", 13.0, 0.1);
+            draw_shape(pm, &s, ix, y + 20.0, &solid(c(200.0 * a, 220, 216, 236)), ts);
+        }
+        let lines = set.news_lines.clone();
+        for (k, (hash, subj)) in lines.iter().take(14).enumerate() {
+            let la = a * ease(((a - 0.3) / 0.7 - k as f32 * 0.03).clamp(0.0, 1.0));
+            fill(pm, PathBuilder::from_circle(ix + 3.0, y + 15.5, 2.5), &solid(cg(220.0 * la, GOLD)), ts);
+            let hs = self.text.shape(F::Bold, hash, 9.5, 1.2);
+            draw_shape(pm, &hs, ix + 14.0, y + 19.5, &solid(cg(200.0 * la, GOLD)), ts);
+            let mut s = subj.clone();
+            let room = iw - 84.0;
+            let mut sh = self.text.shape(F::Ui, &s, 13.0, 0.1);
+            while sh.width > room && s.chars().count() > 4 {
+                s = s.chars().take(s.chars().count() - 4).collect::<String>().trim_end_matches("...").trim_end().to_string() + "...";
+                sh = self.text.shape(F::Ui, &s, 13.0, 0.1);
+            }
+            draw_shape(pm, &sh, ix + 84.0, y + 20.0, &solid(c(235.0 * la, 236, 232, 246)), ts);
+            y += 28.0;
+        }
+        if lines.len() > 14 {
+            let more = self.text.shape(F::Ui, &format!("and {} more", lines.len() - 14), 12.0, 0.1);
+            draw_shape(pm, &more, ix + 84.0, y + 16.0, &solid(c(150.0 * a, 196, 192, 214)), ts);
+        }
+        let by = 548.0;
+        let bw = (iw - 12.0) / 2.0;
+        let can = row.state == "NEW" && !st.any_game && !st.repos.iter().any(|r| repo_busy(&r.state));
+        self.button_gold(pm, ts, "news_update", ix, by, bw, 38.0, "UPDATE NOW", can, hover, a);
+        self.button_ghost(pm, ts, "news_cancel", ix + bw + 12.0, by, bw, 38.0, "CLOSE", true, hover, a);
+    }
+
+    /// Sidebar icons: 0 home, 1 builds, 2 settings.
+    fn nav_icon(&mut self, pm: &mut Pixmap, kind: u8, x: f32, y: f32, col: Color, spin: f32, ts: Transform) {
+        match kind {
+            0 => {
+                fill(pm, poly(&[(x, y + 7.0), (x + 9.0, y - 1.0), (x + 18.0, y + 7.0), (x + 16.0, y + 7.0), (x + 16.0, y + 16.0), (x + 2.0, y + 16.0), (x + 2.0, y + 7.0)]), &solid(col), ts);
+                fill(pm, rect_path(x + 7.0, y + 10.0, 4.0, 6.0), &solid(c(255.0, 10, 8, 22)), ts);
+            }
+            1 => {
+                for (dx, dy) in [(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (10.0, 10.0)] {
+                    fill(pm, rrect(x + dx, y + dy - 1.0, 8.0, 8.0, 1.5), &solid(col), ts);
+                }
+            }
+            _ => {
+                let teeth: Vec<(f32, f32)> = (0..16)
+                    .map(|i| {
+                        let an = i as f32 / 16.0 * std::f32::consts::TAU + spin;
+                        let rr = if i % 2 == 0 { 8.5 } else { 6.3 };
+                        (x + 9.0 + an.cos() * rr, y + 7.5 + an.sin() * rr)
+                    })
+                    .collect();
+                fill(pm, poly(&teeth), &solid(col), ts);
+                fill(pm, PathBuilder::from_circle(x + 9.0, y + 7.5, 2.8), &solid(c(255.0, 10, 8, 22)), ts);
+            }
+        }
+    }
+
+    /// BUILDS page: one card per build (pick it, update it), plus an ADD card.
+    #[allow(clippy::too_many_arguments)]
+    fn builds_page(&mut self, pm: &mut Pixmap, t: f32, st: &Status, hover: Option<&'static str>, ts: Transform, a: f32, dx: f32) {
+        const CARD: [&str; 6] = ["card_0", "card_1", "card_2", "card_3", "card_4", "card_5"];
+        const UP: [&str; 6] = ["repo_up_0", "repo_up_1", "repo_up_2", "repo_up_3", "repo_up_4", "repo_up_5"];
+        let x0 = 250.0 + dx;
+        let head = self.text.shape(F::Heavy, "BUILDS", 40.0, 2.0);
+        draw_shape(pm, &head, x0, 112.0, &solid(c(255.0 * a, 255, 255, 255)), ts);
+        let sub = self.text.shape(F::Ui, "Pick the one you want to play. Each build keeps its own saves.", 13.5, 0.2);
+        draw_shape(pm, &sub, x0, 136.0, &solid(c(200.0 * a, 196, 192, 214)), ts);
+        let any_busy = st.repos.iter().any(|r| repo_busy(&r.state)) || st.adding.as_ref().is_some_and(|r| repo_busy(&r.state));
+        self.button_ghost(pm, ts, "game_pick", 990.0 + dx - 330.0, 84.0, 130.0, 34.0, "GAME FOLDER", true, hover, a);
+        self.button_gold(pm, ts, "repo_check", 990.0 + dx - 190.0, 84.0, 190.0, 34.0, "CHECK FOR UPDATES", !any_busy, hover, a);
+
+        let elist = engines();
+        let cur = elist.get(st.engine).map(|e| e.name).unwrap_or("");
+        let (cw, ch, gap) = (362.0, 128.0, 16.0);
+        let n = st.repos.len().min(5);
+        for slot in 0..=n {
+            let (col, row) = (slot % 2, slot / 2);
+            let (x, y) = (x0 + col as f32 * (cw + gap), 160.0 + row as f32 * (ch + gap));
+            // cards rise in one after another
+            let ka = a * ease(((t - 1.2) / 0.5 - slot as f32 * 0.15).clamp(0.0, 1.0));
+            let y = y + 14.0 * (1.0 - ka);
+            if slot == n {
+                // ADD card (dashed outline, big plus)
+                let hv = self.hover_amount("repo_add", hover == Some("repo_add") && !any_busy);
+                fill(pm, rrect(x, y, cw, ch, 6.0), &solid(c((8.0 + 14.0 * hv) * ka, 255, 255, 255)), ts);
+                let mut sk = Stroke { width: 1.2, ..Stroke::default() };
+                sk.dash = tiny_skia::StrokeDash::new(vec![6.0, 5.0], t * 6.0 * hv);
+                if let Some(p) = rrect(x + 0.5, y + 0.5, cw - 1.0, ch - 1.0, 6.0) {
+                    let colr = c((70.0 + 150.0 * hv) * ka, lerp(255.0, GOLD.0 as f32, hv) as u8, lerp(255.0, GOLD.1 as f32, hv) as u8, lerp(255.0, GOLD.2 as f32, hv) as u8);
+                    pm.stroke_path(&p, &solid(colr), &sk, ts, None);
+                }
+                let (px, py) = (x + 48.0, y + ch / 2.0);
+                let pc = cg((150.0 + 105.0 * hv) * ka, GOLD);
+                line(pm, px - 10.0, py, px + 10.0, py, 2.4, pc, ts);
+                line(pm, px, py - 10.0, px, py + 10.0, 2.4, pc, ts);
+                let (title, note) = match &st.adding {
+                    Some(ad) if repo_busy(&ad.state) => ("ADDING A BUILD...".to_string(), ad.note.clone()),
+                    Some(ad) => ("ADD A BUILD".to_string(), ad.note.clone()),
+                    None if st.repos.len() >= 5 => ("NO ROOM FOR MORE".to_string(), "The launcher shows five builds at most.".to_string()),
+                    None => ("ADD A BUILD".to_string(), "Copy its GitHub link, then click here.".to_string()),
+                };
+                let ts1 = self.text.shape(F::Bold, &title, 15.0, 2.0);
+                draw_shape(pm, &ts1, x + 84.0, y + ch / 2.0 - 2.0, &solid(c(240.0 * ka, 255, 255, 255)), ts);
+                let ns = self.text.shape(F::Ui, &note, 12.5, 0.1);
+                draw_shape(pm, &ns, x + 84.0, y + ch / 2.0 + 18.0, &solid(c(180.0 * ka, 196, 192, 214)), ts);
+                self.hits.push(Hit { id: "repo_add", x, y, w: cw, h: ch, on: !any_busy && st.repos.len() < 5 });
+                break;
+            }
+            let r = &st.repos[slot];
+            let selected = r.name == cur;
+            let busy = repo_busy(&r.state);
+            let hv = self.hover_amount(CARD[slot], hover == Some(CARD[slot]) && !selected);
+            let lift = 3.0 * hv;
+            let y = y - lift;
+            if selected {
+                fill(pm, rrect(x - 4.0, y - 4.0, cw + 8.0, ch + 8.0, 9.0), &solid(cg(22.0 * ka, GOLD)), ts);
+            }
+            fill(pm, rrect(x, y, cw, ch, 6.0), &lin(0.0, y, 0.0, y + ch, &[(0.0, c((205.0 + 20.0 * hv) * ka, 26, 21, 46)), (1.0, c(215.0 * ka, 13, 11, 28))]), ts);
+            let bcol = if selected { cg(210.0 * ka, GOLD) } else { c((40.0 + 60.0 * hv) * ka, 255, 255, 255) };
+            stroke(pm, rrect(x + 0.5, y + 0.5, cw - 1.0, ch - 1.0, 6.0), 1.0, bcol, ts);
+            // a thin gold edge on the left of the selected card
+            if selected {
+                fill(pm, rrect(x, y + 18.0, 3.0, ch - 36.0, 1.5), &solid(cg(255.0 * ka, GOLD)), ts);
+            }
+            self.hits.push(Hit { id: CARD[slot], x, y, w: cw, h: ch, on: !selected });
+            let name = self.text.shape(F::Heavy, &r.name, 20.0, 1.4);
+            draw_shape(pm, &name, x + 20.0, y + 34.0, &solid(c(250.0 * ka, 255, 255, 255)), ts);
+            if selected {
+                let pill = self.text.shape(F::Bold, "SELECTED", 9.5, 2.0);
+                let pw = pill.width + 20.0;
+                fill(pm, rrect(x + cw - pw - 16.0, y + 16.0, pw, 20.0, 10.0), &solid(cg(255.0 * ka, GOLD)), ts);
+                draw_shape(pm, &pill, x + cw - pw - 6.0, y + 29.5, &solid(cg(255.0 * ka, INK)), ts);
+            }
+            let (dot, label) = match r.state.as_str() {
+                "NEW" => (cg(255.0, GOLD), format!("{} NEW UPDATE{}", r.count, if r.count == 1 { "" } else { "S" })),
+                "OK" => (c(255.0, 70, 235, 140), "UP TO DATE".to_string()),
+                "FAILED" => (c(255.0, 255, 86, 96), "PROBLEM".to_string()),
+                "CHECKING" => (cg(255.0, GOLD), "CHECKING".to_string()),
+                "UPDATING" => (cg(255.0, GOLD), "UPDATING".to_string()),
+                "BUILDING" => (cg(255.0, GOLD), "BUILDING".to_string()),
+                _ => (c(255.0, 120, 116, 140), "NOT CHECKED".to_string()),
+            };
+            let mut d = dot;
+            d.apply_opacity(ka * if busy { 0.45 + 0.55 * (t * 5.0).sin().abs() } else { 1.0 });
+            fill(pm, PathBuilder::from_circle(x + 24.0, y + 53.5, 3.5), &solid(d), ts);
+            let info = if r.head.is_empty() { label } else { format!("{label}   {}", r.head) };
+            let s1 = self.text.shape(F::Bold, &info, 10.5, 1.4);
+            draw_shape(pm, &s1, x + 34.0, y + 57.5, &solid(c(225.0 * ka, 220, 216, 236)), ts);
+            if r.state == "NEW" {
+                // link to the list of waiting changes
+                const NEWS: [&str; 6] = ["news_0", "news_1", "news_2", "news_3", "news_4", "news_5"];
+                let hn = self.hover_amount(NEWS[slot], hover == Some(NEWS[slot]));
+                let lk = self.text.shape(F::Bold, "WHAT'S NEW", 10.5, 1.4);
+                let lx = x + 34.0 + s1.width + 18.0;
+                draw_shape(pm, &lk, lx, y + 57.5, &solid(cg((200.0 + 55.0 * hn) * ka, GOLD)), ts);
+                line(pm, lx, y + 61.5, lx + lk.width * (0.35 + 0.65 * hn), y + 61.5, 1.0, cg(200.0 * ka, GOLD), ts);
+                let ax = lx + lk.width + 6.0 + 3.0 * hn;
+                line(pm, ax, y + 50.0, ax + 4.0, y + 54.0, 1.4, cg(230.0 * ka, GOLD), ts);
+                line(pm, ax + 4.0, y + 54.0, ax, y + 58.0, 1.4, cg(230.0 * ka, GOLD), ts);
+                self.hits.push(Hit { id: NEWS[slot], x: lx - 6.0, y: y + 42.0, w: lk.width + 22.0, h: 24.0, on: true });
+            }
+            // second line: what is going on, a problem, or the build's last run
+            let last = st.lasts.iter().find(|(n, _)| *n == r.name).map(|(_, s)| s.clone()).unwrap_or_default();
+            // compact last run: "14.2 FPS IN WORLD  /  3M 35S"
+            let parts: Vec<&str> = last.split("   /   ").collect();
+            let fps = parts.iter().find_map(|p| p.strip_prefix("AVG ").and_then(|v| v.split(' ').next()));
+            let dur = parts.first().copied().unwrap_or("");
+            let short = match fps {
+                Some(f) => format!("LAST RUN  {f} FPS  /  {dur}"),
+                None if !last.is_empty() => format!("LAST RUN  {dur}  /  NOT IN WORLD"),
+                None => "NOT PLAYED YET".to_string(),
+            } + if last.contains("CRASHED") { "  /  CRASHED" } else { "" };
+            let mut note = if busy || r.state == "FAILED" { r.note.clone() } else { short };
+            let room = if busy { cw - 40.0 } else { cw - 40.0 - 116.0 };
+            let mut ns = self.text.shape(F::Ui, &note, 12.0, 0.1);
+            while ns.width > room && note.chars().count() > 4 {
+                note = note.chars().take(note.chars().count() - 4).collect::<String>().trim_end_matches("...").to_string() + "...";
+                ns = self.text.shape(F::Ui, &note, 12.0, 0.1);
+            }
+            let ncol = if r.state == "FAILED" { c(220.0 * ka, 255, 140, 146) } else { c(170.0 * ka, 196, 192, 214) };
+            draw_shape(pm, &ns, x + 20.0, y + ch - 22.0, &solid(ncol), ts);
+            if busy {
+                let k = (t * 0.7).rem_euclid(1.0);
+                let bx = x + cw * k;
+                line(pm, (bx - 70.0).max(x + 6.0), y + ch - 1.5, bx.min(x + cw - 6.0), y + ch - 1.5, 2.0, cg(220.0 * ka, GOLD), ts);
+            } else {
+                let can = !any_busy && !st.any_game;
+                let (bx, by, bw, bh) = (x + cw - 116.0, y + ch - 42.0, 100.0, 28.0);
+                if r.state == "NEW" {
+                    self.button_gold(pm, ts, UP[slot], bx, by, bw, bh, "UPDATE", can, hover, ka);
+                } else {
+                    self.button_ghost(pm, ts, UP[slot], bx, by, bw, bh, "REBUILD", can && !r.state.is_empty(), hover, ka);
+                }
+            }
+        }
+        if n < 4 {
+            let hint = if st.any_game { "Close the game to update a build." } else { "Click a card to pick that build. Updates keep the old version as a backup." };
+            let hs = self.text.shape(F::Ui, hint, 12.0, 0.2);
+            draw_shape(pm, &hs, x0, 586.0, &solid(c(150.0 * a, 196, 192, 214)), ts);
+        }
+    }
+
+    /// HOME page: the selected build as a big card with PLAY.
+    #[allow(clippy::too_many_arguments)]
+    fn home_page(&mut self, pm: &mut Pixmap, t: f32, st: &Status, hover: Option<&'static str>, build: &str, ts: Transform, a: f32, dx: f32) {
+        let x0 = 250.0 + dx;
+        let elist = engines();
+        let ename = elist.get(st.engine).map(|e| e.name).unwrap_or("");
+        let row = st.repos.iter().find(|r| r.name == ename);
+        // tagline
+        let ta = a * ease((t - 0.6) / 1.0);
+        line(pm, x0 + 2.0, 104.0, x0 + 2.0 + 30.0 * ta, 104.0, 1.6, cg(255.0 * ta, GOLD), ts);
+        // the version you are on (short commit), not the branch name
+        let ver = row.map(|r| r.head.clone()).filter(|h| !h.is_empty()).unwrap_or_else(|| build.to_string());
+        let tl = self.text.shape(F::Bold, &format!("SELECTED BUILD  {}", ver.to_uppercase()), 11.5, 2.4 + 3.0 * (1.0 - ta));
+        draw_shape(pm, &tl, x0 + 44.0, 108.5, &solid(cg(235.0 * ta, GOLD)), ts);
+        // the build's name, gold, revealed letter by letter (sized to fit)
+        let mut px = 86.0;
+        let mut big = self.text.shape(F::Heavy, ename, px, 2.0);
+        if big.width > 700.0 {
+            px *= 700.0 / big.width;
+            big = self.text.shape(F::Heavy, ename, px, 2.0);
+        }
+        let base = 120.0 + px;
+        for (i, g) in big.glyphs.iter().enumerate() {
+            let p = a * ease((t - 0.9 - i as f32 * 0.04) / 0.6);
+            if p <= 0.0 {
+                continue;
+            }
+            let at = ts.pre_translate(x0, base + 20.0 * (1.0 - p));
+            pm.fill_path(g, &solid(c(110.0 * p, 0, 0, 0)), FillRule::Winding, at.pre_translate(3.0, 4.0), None);
+            let paint = lin(0.0, -px * 0.75, 0.0, 0.0, &[(0.0, c(255.0 * p, 255, 232, 172)), (0.55, c(255.0 * p, 242, 196, 112)), (1.0, c(255.0 * p, 206, 136, 62))]);
+            pm.fill_path(g, &paint, FillRule::Winding, at, None);
+            let cyc = (t - 3.0).rem_euclid(6.0) / 1.3;
+            if t > 3.0 && cyc < 1.0 {
+                let sx = -60.0 + cyc * (big.width + 120.0);
+                let sheen = lin(sx - 40.0, -px, sx + 40.0, 0.0, &[(0.0, c(0.0, 255, 255, 255)), (0.5, c(140.0 * p, 255, 252, 236)), (1.0, c(0.0, 255, 255, 255))]);
+                pm.fill_path(g, &sheen, FillRule::Winding, at, None);
+            }
+        }
+        let sub = self.text.shape(F::Ui, &home_line(st), 14.0, 0.2);
+        draw_shape(pm, &sub, x0 + 2.0, base + 30.0, &solid(c(200.0 * ta, 196, 192, 214)), ts);
+
+        // ---- stats card (live while playing, else the last run)
+        let ca = a * ease((t - 1.5) / 0.6);
+        let (cx, cy, cw, chh) = (x0, 262.0 + 10.0 * (1.0 - ca), 740.0, 112.0);
+        fill(pm, rrect(cx, cy, cw, chh, 8.0), &lin(0.0, cy, 0.0, cy + chh, &[(0.0, c(190.0 * ca, 24, 19, 42)), (1.0, c(200.0 * ca, 12, 10, 26))]), ts);
+        stroke(pm, rrect(cx + 0.5, cy + 0.5, cw - 1.0, chh - 1.0, 8.0), 1.0, c(40.0 * ca, 255, 255, 255), ts);
+        let mut blocks: Vec<(String, String, Option<Color>)> = Vec::new();
+        if st.game && st.fps > 0.0 {
+            blocks.push(("LIVE FPS".into(), format!("{:.1}", st.fps), Some(c(255.0, 70, 235, 140))));
+            blocks.push(("MS A FRAME".into(), format!("{:.0}", st.ms), None));
+            blocks.push(("DRAWS".into(), format!("{}", st.draws), None));
+            blocks.push(("RAM".into(), format!("{:.1} GB", st.ram_gb), None));
+        } else {
+            let parts: Vec<&str> = st.last.split("   /   ").collect();
+            let fps = parts.iter().find_map(|p| p.strip_prefix("AVG ").and_then(|v| v.split(' ').next())).unwrap_or("--");
+            let dur = parts.first().filter(|p| p.ends_with('S')).copied().unwrap_or("--");
+            let changed = st.last.contains("FILES CHANGED");
+            let crashed = st.last.contains("CRASHED");
+            let (res, col) = if st.last.is_empty() {
+                ("--", None)
+            } else if changed {
+                ("FILES CHANGED", Some(c(255.0, 255, 86, 96)))
+            } else if crashed {
+                ("CRASHED", Some(c(255.0, 255, 86, 96)))
+            } else {
+                ("FINE", Some(c(255.0, 70, 235, 140)))
+            };
+            // the last run that reached the world (a short test run may not have)
+            let world = st.history.iter().rev().find(|h| h.0 > 0.0).map(|h| format!("{:.1}", h.0));
+            let _ = fps;
+            blocks.push(("FPS IN THE WORLD".into(), world.unwrap_or_else(|| "--".into()), None));
+            blocks.push(("LAST SESSION".into(), dur.to_string(), None));
+            blocks.push(("HOW IT ENDED".into(), res.to_string(), col));
+        }
+        // recent runs chart on the right (not while playing)
+        let chart_w = if st.game && st.fps > 0.0 { 0.0 } else { 236.0 };
+        if chart_w > 0.0 {
+            let gx = cx + cw - chart_w;
+            line(pm, gx, cy + 24.0, gx, cy + chh - 24.0, 1.0, c(30.0 * ca, 255, 255, 255), ts);
+            let lb = self.text.shape(F::Bold, "LAST 10 RUNS", 9.5, 2.2);
+            draw_shape(pm, &lb, gx + 26.0, cy + 38.0, &solid(c(150.0 * ca, 196, 192, 214)), ts);
+            let best = st.history.iter().map(|h| h.0).fold(0.0f32, f32::max);
+            if best > 0.0 {
+                let bs = self.text.shape(F::Bold, &format!("BEST {best:.1}"), 9.5, 1.6);
+                draw_shape(pm, &bs, gx + chart_w - 26.0 - bs.width, cy + 38.0, &solid(cg(200.0 * ca, GOLD)), ts);
+            }
+            let (ax, aw, top, bot) = (gx + 26.0, chart_w - 52.0, cy + 50.0, cy + chh - 22.0);
+            let slot = aw / 10.0;
+            let scale = best.max(20.0);
+            let n = st.history.len();
+            for (k, (fps, crashed)) in st.history.iter().enumerate() {
+                let i = 10 - n + k; // newest on the right
+                let grow = ease(((t - 1.6) / 0.6 - k as f32 * 0.05).clamp(0.0, 1.0));
+                let hgt = if *fps > 0.0 { ((fps / scale) * (bot - top)).max(4.0) } else { 3.0 } * grow;
+                let col = if *crashed {
+                    c(230.0 * ca, 255, 86, 96)
+                } else if *fps <= 0.0 {
+                    c(90.0 * ca, 196, 192, 214)
+                } else if k + 1 == n {
+                    cg(255.0 * ca, GOLD)
+                } else {
+                    cg(150.0 * ca, GOLD)
+                };
+                fill(pm, rrect(ax + slot * i as f32 + 2.0, bot - hgt, slot - 6.0, hgt, 2.0), &solid(col), ts);
+            }
+            if n == 0 {
+                let ns = self.text.shape(F::Ui, "No runs yet", 12.0, 0.1);
+                draw_shape(pm, &ns, ax, bot - 4.0, &solid(c(150.0 * ca, 196, 192, 214)), ts);
+            }
+            line(pm, ax, bot + 0.5, ax + aw, bot + 0.5, 1.0, c(40.0 * ca, 255, 255, 255), ts);
+        }
+        let bw = (cw - chart_w) / blocks.len() as f32;
+        for (k, (label, value, dot)) in blocks.iter().enumerate() {
+            let bx = cx + 28.0 + bw * k as f32;
+            if k > 0 {
+                line(pm, cx + bw * k as f32, cy + 24.0, cx + bw * k as f32, cy + chh - 24.0, 1.0, c(30.0 * ca, 255, 255, 255), ts);
+            }
+            let lb = self.text.shape(F::Bold, label, 9.5, 2.2);
+            draw_shape(pm, &lb, bx, cy + 38.0, &solid(c(150.0 * ca, 196, 192, 214)), ts);
+            let mut vx = bx;
+            if let Some(d) = dot {
+                let mut d = *d;
+                d.apply_opacity(ca * if st.game { 0.55 + 0.45 * (t * 4.0).sin() } else { 1.0 });
+                fill(pm, PathBuilder::from_circle(bx + 5.0, cy + 70.0, 4.5), &solid(d), ts);
+                vx += 18.0;
+            }
+            // long values ("FILES CHANGED") get a smaller size so they stay inside their block
+            let mut px = 30.0;
+            let mut vs = self.text.shape(F::Heavy, value, px, 1.0);
+            if vs.width > bw - 40.0 - (vx - bx) {
+                px *= (bw - 40.0 - (vx - bx)) / vs.width;
+                vs = self.text.shape(F::Heavy, value, px, 1.0);
+            }
+            draw_shape(pm, &vs, vx, cy + 82.0, &solid(c(245.0 * ca, 255, 255, 255)), ts);
+        }
+
+        // ---- PLAY
+        // nothing starts while any build's game runs, or while this build is being updated or built
+        let row_busy = row.is_some_and(|r| repo_busy(&r.state));
+        let busy = st.pre || st.game || st.any_game || row_busy;
+        let ready = st.ready && !busy;
+        let pa = a * ease((t - 1.8) / 0.6);
+        let (x, y, w, h) = (x0 - 24.0 * (1.0 - pa), 398.0, 330.0, 62.0);
+        let hv = self.hover_amount("play", hover == Some("play") && ready);
+        let target = if st.total > 0 { st.done as f32 / st.total as f32 } else { 0.0 };
+        self.shown += (target - self.shown) * 0.05;
+        if ready {
+            let pulse = (t * 2.6).sin() * 0.5 + 0.5;
+            for j in [3.0f32, 2.0, 1.0] {
+                let g = j * (3.0 + 2.0 * pulse) + hv * 3.0;
+                fill(pm, rrect(x - g, y - g, w + 2.0 * g, h + 2.0 * g, 3.0 + g), &solid(cg((14.0 + 10.0 * hv) * pa, GOLD)), ts);
+            }
+            fill(pm, rrect(x, y, w, h, 3.0), &lin(0.0, y, 0.0, y + h, &[(0.0, c(255.0 * pa, 255, (222.0 + 14.0 * hv) as u8, (150.0 + 40.0 * hv) as u8)), (1.0, c(255.0 * pa, 236, (168.0 + 30.0 * hv) as u8, 84))]), ts);
+            let sx = x + ((t * 0.45).rem_euclid(1.6) - 0.3) * w;
+            fill(pm, poly(&[(sx, y), (sx + 46.0, y), (sx + 26.0, y + h), (sx - 20.0, y + h)]).filter(|_| sx > x && sx + 46.0 < x + w), &solid(c(70.0 * pa, 255, 255, 255)), ts);
+            fill(pm, poly(&[(x + 34.0, y + 20.0), (x + 34.0, y + 42.0), (x + 53.0, y + 31.0)]), &solid(cg(255.0 * pa, INK)), ts);
+            let play = self.text.shape(F::Heavy, "PLAY", 36.0, 3.0);
+            draw_shape(pm, &play, x + 70.0, y + 44.0, &solid(cg(255.0 * pa, INK)), ts);
+            let ax = x + w - 42.0 + 8.0 * hv;
+            let mut pb = PathBuilder::new();
+            pb.move_to(ax, y + 22.0);
+            pb.line_to(ax + 9.0, y + 31.0);
+            pb.line_to(ax, y + 40.0);
+            stroke(pm, pb.finish(), 2.4, cg(255.0 * pa, INK), ts);
+        } else {
+            fill(pm, rrect(x, y, w, h, 3.0), &solid(c(26.0 * pa, 255, 255, 255)), ts);
+            if st.pre && st.total > 0 {
+                fill(pm, rrect(x, y, (w * self.shown).max(6.0), h, 3.0), &lin(x, 0.0, x + w, 0.0, &[(0.0, cg(40.0 * pa, GOLD)), (1.0, cg(110.0 * pa, GOLD))]), ts);
+            }
+            stroke(pm, rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 3.0), 1.0, c(90.0 * pa, 255, 255, 255), ts);
+            let label = if st.game || st.any_game {
+                "GAME RUNNING"
+            } else if st.pre {
+                "PRELOADING"
+            } else if let Some(r) = row.filter(|r| repo_busy(&r.state)) {
+                if r.state == "UPDATING" { "UPDATING" } else if r.state == "CHECKING" { "CHECKING" } else { "BUILDING" }
+            } else {
+                "LOADING"
+            };
+            let lb = self.text.shape(F::Heavy, label, 26.0, 2.0);
+            draw_shape(pm, &lb, x + 26.0, y + 40.0, &solid(c(240.0 * pa, 255, 255, 255)), ts);
+            if st.pre && st.total > 0 {
+                let pct = self.text.shape(F::Heavy, &format!("{}%", (self.shown * 100.0).floor() as u32), 26.0, 1.0);
+                draw_shape(pm, &pct, x + w - 26.0 - pct.width, y + 40.0, &solid(cg(255.0 * pa, GOLD)), ts);
+            } else if busy {
+                let blink = (t * 4.0).sin() * 0.5 + 0.5;
+                fill(pm, PathBuilder::from_circle(x + w - 36.0, y + 31.0, 5.0), &solid(c(255.0 * pa * (0.4 + 0.6 * blink), 70, 235, 140)), ts);
+            }
+        }
+        self.hits.push(Hit { id: "play", x, y, w, h, on: ready });
+        // update nudge next to PLAY when this build has updates waiting
+        if let Some(r) = row.filter(|r| r.state == "NEW") {
+            let ux = x0 + 350.0;
+            let hu = self.hover_amount("nav_builds_up", hover == Some("nav_builds_up"));
+            fill(pm, rrect(ux, y + 8.0, 250.0, 46.0, 6.0), &solid(cg((30.0 + 30.0 * hu) * pa, GOLD)), ts);
+            stroke(pm, rrect(ux + 0.5, y + 8.5, 249.0, 45.0, 6.0), 1.0, cg(160.0 * pa, GOLD), ts);
+            let l1 = self.text.shape(F::Bold, &format!("{} UPDATE{} READY", r.count, if r.count == 1 { "" } else { "S" }), 11.5, 2.0);
+            draw_shape(pm, &l1, ux + 18.0, y + 29.0, &solid(cg(255.0 * pa, GOLD)), ts);
+            let l2 = self.text.shape(F::Ui, "Open BUILDS to install it", 12.0, 0.1);
+            draw_shape(pm, &l2, ux + 18.0, y + 46.0, &solid(c(200.0 * pa, 220, 216, 236)), ts);
+            self.hits.push(Hit { id: "nav_builds_up", x: ux, y: y + 8.0, w: 250.0, h: 46.0, on: true });
+        }
+
+        let ba = a * ease((t - 2.0) / 0.6);
+        self.button_ghost(pm, ts, "preload", x0, 476.0, 120.0, 34.0, "PRELOAD", !busy, hover, ba);
+        self.button_ghost(pm, ts, "runs", x0 + 130.0, 476.0, 120.0, 34.0, "RUN LOGS", true, hover, ba);
+        self.button_ghost(pm, ts, "build", x0 + 260.0, 476.0, 120.0, 34.0, "REBUILD", !busy, hover, ba);
+        self.button_ghost(pm, ts, "change_build", x0 + 390.0, 476.0, 170.0, 34.0, "CHANGE BUILD", true, hover, ba);
+
+        // ---- status line
+        let bb = a * ease((t - 2.1) / 0.7);
+        let by = 536.0;
+        line(pm, x0, by, x0 + 740.0, by, 1.0, c(40.0 * bb, 255, 255, 255), ts);
+        if st.total > 0 {
+            let pw = 740.0 * self.shown;
+            line(pm, x0, by, x0 + pw, by, 2.0, cg(230.0 * bb, GOLD), ts);
+        }
+        let cols: Vec<(f32, &str, String, Option<Color>)> = vec![
+            (0.0, "GAME", if st.game { "RUNNING".into() } else { "OFFLINE".into() }, Some(if st.game { c(255.0, 70, 235, 140) } else { c(255.0, 120, 116, 140) })),
+            (150.0, "PRELOAD", if st.total > 0 { format!("{}%  {} / {}", (self.shown * 100.0).floor() as u32, st.done, st.total) } else if !st.pre_note.is_empty() { st.pre_note.clone() } else { "NOT RUN".into() }, if st.pre { Some(cg(255.0, GOLD)) } else { None }),
+            (390.0, "PIPELINES", format!("{}", st.pipes), None),
+            (540.0, "GAME FILES", "READ ONLY".into(), None),
+        ];
+        for (ox, label, value, dot) in cols {
+            let cx = x0 + ox;
+            let lb = self.text.shape(F::Bold, label, 9.5, 2.2);
+            draw_shape(pm, &lb, cx, by + 22.0, &solid(c(150.0 * bb, 196, 192, 214)), ts);
+            let mut vx = cx;
+            if let Some(d) = dot {
+                let mut d = d;
+                d.apply_opacity(bb * if label == "GAME" && st.game || label == "PRELOAD" { 0.55 + 0.45 * (t * 4.0).sin() } else { 1.0 });
+                fill(pm, PathBuilder::from_circle(cx + 4.0, by + 39.5, 3.5), &solid(d), ts);
+                vx += 13.0;
+            }
+            let vs = self.text.shape(F::Bold, &value, 13.5, 0.8);
+            draw_shape(pm, &vs, vx, by + 44.5, &solid(c(235.0 * bb, 255, 255, 255)), ts);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ui(&mut self, pm: &mut Pixmap, t: f32, st: &Status, hover: Option<&'static str>, build: &str, ts: Transform, set: &mut SettingsUi) {
+        // the scene is dimmed under the content so text reads well, more on BUILDS
+        set.page_anim += (set.page as f32 - set.page_anim) * 0.16;
+        let pg = set.page_anim.clamp(0.0, 1.0);
+        let da = ease((t - 0.6) / 1.0);
+        fill(pm, rect_path(0.0, 0.0, W, H), &lin(0.0, 0.0, W, 0.0, &[(0.0, c((150.0 + 40.0 * pg) * da, 8, 6, 18)), (0.55, c((70.0 + 90.0 * pg) * da, 8, 6, 18)), (1.0, c((10.0 + 120.0 * pg) * da, 8, 6, 18))]), ts);
+
+        // ---- sidebar
+        let a = ease((t - 0.5) / 0.8);
+        let sw = 210.0;
+        let ox = -sw * (1.0 - a);
+        fill(pm, rect_path(ox, 0.0, sw, H), &lin(ox, 0.0, ox + sw, 0.0, &[(0.0, c(240.0, 9, 7, 20)), (1.0, c(225.0, 14, 11, 30))]), ts);
+        line(pm, ox + sw, 0.0, ox + sw, H, 1.0, cg(70.0 * a, GOLD), ts);
+        stroke(pm, rrect(ox + 26.5, 26.5, 34.0, 34.0, 4.0), 1.6, cg(230.0 * a, GOLD), ts);
+        let mk = self.text.shape(F::Heavy, "MK", 18.0, 0.5);
+        draw_shape(pm, &mk, ox + 43.5 - mk.width / 2.0, 50.5, &solid(cg(255.0 * a, GOLD)), ts);
+        let name = self.text.shape(F::Bold, "PROJECT MK", 13.0, 2.6);
+        draw_shape(pm, &name, ox + 72.0, 42.0, &solid(c(240.0 * a, 255, 255, 255)), ts);
+        let tag = self.text.shape(F::Bold, "LAUNCHER", 9.0, 3.0);
+        draw_shape(pm, &tag, ox + 72.0, 57.0, &solid(c(150.0 * a, 196, 192, 214)), ts);
+
+        let new_count = st.repos.iter().filter(|r| r.state == "NEW").count();
+        let items: [(&'static str, &'static str, &str, u8); 3] = [("nav_home", "sel_home", "HOME", 0), ("nav_builds", "sel_builds", "BUILDS", 1), ("settings", "sel_settings", "SETTINGS", 2)];
+        for (k, (id, sel_id, label, kind)) in items.iter().enumerate() {
+            let y = 112.0 + k as f32 * 48.0;
+            let ka = a * ease(((t - 0.9) / 0.5 - k as f32 * 0.2).clamp(0.0, 1.0));
+            let on = if *kind == 2 { set.open } else { set.page == *kind && !set.open };
+            let sel = self.hover_amount(*sel_id, on);
+            let hv = self.hover_amount(*id, hover == Some(*id));
+            fill(pm, rrect(ox + 14.0, y, sw - 28.0, 40.0, 5.0), &solid(c((16.0 * hv + 26.0 * sel) * ka, 255, 255, 255)), ts);
+            fill(pm, rrect(ox + 14.0, y + 20.0 - 12.0 * sel, 3.0, 24.0 * sel, 1.5), &solid(cg(255.0 * ka * sel, GOLD)), ts);
+            let k2 = sel.max(hv);
+            let col = c((170.0 + 85.0 * k2) * ka, lerp(196.0, if sel > 0.5 { GOLD.0 as f32 } else { 255.0 }, k2) as u8, lerp(192.0, if sel > 0.5 { GOLD.1 as f32 } else { 255.0 }, k2) as u8, lerp(214.0, if sel > 0.5 { GOLD.2 as f32 } else { 255.0 }, k2) as u8);
+            self.nav_icon(pm, *kind, ox + 32.0, y + 13.0, col, t * 0.6 * hv, ts);
+            let lb = self.text.shape(F::Bold, label, 12.0, 2.4);
+            draw_shape(pm, &lb, ox + 62.0, y + 25.0, &solid(col), ts);
+            if *kind == 1 && new_count > 0 {
+                let blink = 0.75 + 0.25 * (t * 3.0).sin();
+                let nb = self.text.shape(F::Bold, &format!("{new_count}"), 10.5, 0.5);
+                let bw = (nb.width + 14.0).max(22.0);
+                fill(pm, rrect(ox + sw - 32.0 - bw, y + 10.0, bw, 20.0, 10.0), &solid(cg(255.0 * ka * blink, GOLD)), ts);
+                draw_shape(pm, &nb, ox + sw - 32.0 - bw + (bw - nb.width) / 2.0, y + 24.0, &solid(cg(255.0 * ka, INK)), ts);
+            }
+            self.hits.push(Hit { id: *id, x: ox + 14.0, y, w: sw - 28.0, h: 40.0, on: true });
+        }
+        // drives found on this PC, at the bottom of the sidebar
+        let nd = st.drives.len().min(4);
+        let mut dy = H - 26.0 - 50.0 * nd as f32;
+        let dl = self.text.shape(F::Bold, "DRIVES", 9.0, 2.6);
+        draw_shape(pm, &dl, ox + 28.0, dy - 14.0, &solid(c(110.0 * a, 196, 192, 214)), ts);
+        for (letter, free, total, tg) in st.drives.iter().take(nd) {
+            let label = if tg.is_empty() { format!("{letter}:") } else { format!("{letter}:   {tg}") };
+            let lb = self.text.shape(F::Bold, &label, 9.5, 2.0);
+            draw_shape(pm, &lb, ox + 28.0, dy + 12.0, &solid(c(170.0 * a, 196, 192, 214)), ts);
+            let vs = self.text.shape(F::Bold, &format!("{free:.0} GB FREE"), 12.5, 0.8);
+            draw_shape(pm, &vs, ox + 28.0, dy + 30.0, &solid(c(235.0 * a, 255, 255, 255)), ts);
+            let used = (1.0 - free / total.max(1.0)).clamp(0.0, 1.0) as f32;
+            let bw = sw - 56.0;
+            fill(pm, rrect(ox + 28.0, dy + 37.0, bw, 3.0, 1.5), &solid(c(45.0 * a, 255, 255, 255)), ts);
+            let col = if used > 0.92 { c(255.0 * a, 255, 86, 96) } else { cg(230.0 * a, GOLD) };
+            fill(pm, rrect(ox + 28.0, dy + 37.0, bw * used * ease((t - 1.5) / 1.2), 3.0, 1.5), &solid(col), ts);
+            dy += 50.0;
+        }
+
+        // ---- window buttons
+        for (id, x) in [("min", W - 100.0), ("close", W - 56.0)] {
+            let hv = self.hover_amount(id, hover == Some(id));
+            if hv > 0.02 {
+                let col = if id == "close" { c(220.0 * hv, 232, 17, 35) } else { c(50.0 * hv, 255, 255, 255) };
+                fill(pm, rrect(x, 16.0, 40.0, 30.0, 4.0), &solid(col), ts);
+            }
+            let (mx, my) = (x + 20.0, 31.0);
+            if id == "close" {
+                line(pm, mx - 5.0, my - 5.0, mx + 5.0, my + 5.0, 1.5, c(230.0 * a, 255, 255, 255), ts);
+                line(pm, mx + 5.0, my - 5.0, mx - 5.0, my + 5.0, 1.5, c(230.0 * a, 255, 255, 255), ts);
+            } else {
+                line(pm, mx - 6.0, my, mx + 6.0, my, 1.5, c(230.0 * a, 255, 255, 255), ts);
+            }
+            self.hits.push(Hit { id, x, y: 16.0, w: 40.0, h: 30.0, on: true });
+        }
+
+        // ---- pages: HOME and BUILDS cross-fade and slide; only the one in front takes clicks
+        let n0 = self.hits.len();
+        if pg < 0.99 {
+            self.home_page(pm, t, st, hover, build, ts, 1.0 - pg, -50.0 * pg);
+            if set.page != 0 {
+                self.hits.truncate(n0);
+            }
+        }
+        let n1 = self.hits.len();
+        if pg > 0.01 {
+            self.builds_page(pm, t, st, hover, ts, pg, 50.0 * (1.0 - pg));
+            if set.page != 1 {
+                self.hits.truncate(n1);
+            }
+        }
+
+        self.drawer(pm, hover, set, ts);
+        self.news_drawer(pm, st, hover, set, ts);
+        self.add_drawer(pm, t, st, hover, set, ts);
+        if set.need_game {
+            self.game_gate(pm, t, hover, ts);
+        }
+
+        // ---- toast
+        let age = t - self.toast_t;
+        if age < 3.0 && !self.toast.is_empty() {
+            let k = if age < 0.25 { age / 0.25 } else if age > 2.4 { (3.0 - age) / 0.6 } else { 1.0 };
+            let tw = 320.0;
+            let (tx, ty) = ((W - tw) / 2.0, 66.0 - 10.0 * (1.0 - k));
+            fill(pm, rrect(tx, ty, tw, 36.0, 3.0), &solid(cg(240.0 * k, GOLD)), ts);
+            let msg = self.toast.clone();
+            let sh = self.text.shape(F::Bold, &msg, 13.0, 1.6);
+            draw_shape(pm, &sh, tx + (tw - sh.width) / 2.0, ty + 23.0, &solid(cg(255.0 * k, INK)), ts);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- icon
+fn make_icon(n: u32, text: &mut Text) -> Pixmap {
+    let mut pm = Pixmap::new(n, n).unwrap();
+    let k = n as f32 / 256.0;
+    let ts = Transform::from_scale(k, k);
+    fill(&mut pm, rrect(0.0, 0.0, 256.0, 256.0, 46.0), &lin(0.0, 0.0, 0.0, 256.0, &[(0.0, c(255.0, 12, 12, 30)), (0.62, c(255.0, 120, 38, 92)), (1.0, c(255.0, 240, 120, 90))]), ts);
+    let disc: Vec<(f32, f32)> = (0..64).map(|i| {
+        let a = i as f32 / 64.0 * std::f32::consts::TAU;
+        (128.0 + a.cos() * 70.0, (196.0 + a.sin() * 70.0).min(200.0))
+    }).collect();
+    fill(&mut pm, poly(&disc), &lin(0.0, 126.0, 0.0, 200.0, &[(0.0, c(255.0, 255, 246, 220)), (1.0, c(255.0, 255, 150, 92))]), ts);
+    fill(&mut pm, rrect(0.0, 200.0, 256.0, 56.0, 0.0).and_then(|_| {
+        let mut pb = PathBuilder::new();
+        pb.move_to(0.0, 200.0);
+        pb.line_to(256.0, 200.0);
+        pb.line_to(256.0, 210.0);
+        pb.cubic_to(256.0, 235.0, 235.0, 256.0, 210.0, 256.0);
+        pb.line_to(46.0, 256.0);
+        pb.cubic_to(21.0, 256.0, 0.0, 235.0, 0.0, 210.0);
+        pb.close();
+        pb.finish()
+    }), &solid(c(255.0, 14, 8, 26)), ts);
+    let mk = text.shape(F::Heavy, "MK", 150.0, 2.0);
+    draw_shape(&mut pm, &mk, 128.0 - mk.width / 2.0, 160.0, &solid(c(120.0, 0, 0, 0)), ts.pre_translate(4.0, 5.0));
+    draw_shape(&mut pm, &mk, 128.0 - mk.width / 2.0, 160.0, &lin(0.0, -110.0, 0.0, 0.0, &[(0.0, c(255.0, 255, 236, 184)), (1.0, c(255.0, 220, 150, 70))]), ts);
+    pm
+}
+fn write_ico(pm: &Pixmap, path: &FsPath) -> std::io::Result<()> {
+    let png = pm.encode_png().map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+    let mut b = Vec::new();
+    b.extend_from_slice(&[0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 32, 0]);
+    b.extend_from_slice(&(png.len() as u32).to_le_bytes());
+    b.extend_from_slice(&22u32.to_le_bytes());
+    b.extend_from_slice(&png);
+    std::fs::write(path, b)
+}
+fn window_icon(text: &mut Text) -> Option<Icon> {
+    let pm = make_icon(64, text);
+    let mut rgba = Vec::with_capacity(64 * 64 * 4);
+    for p in pm.pixels() {
+        let c = p.demultiply();
+        rgba.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+    }
+    Icon::from_rgba(rgba, 64, 64).ok()
+}
+
+// ---------------------------------------------------------------- Windows bits
+fn single_instance() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, SetForegroundWindow, ShowWindow, SW_RESTORE};
+    unsafe {
+        let _h = CreateMutexW(std::ptr::null(), 1, wide("Local\\ProjectMKLauncher").as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            // the running one may be hidden in the tray: ask it to come back
+            let tw = FindWindowW(wide(TRAY_CLASS).as_ptr(), std::ptr::null());
+            if !tw.is_null() {
+                PostMessageW(tw, WM_SHOW_ME, 0, 0);
+                return false;
+            }
+            let hw = FindWindowW(std::ptr::null(), wide(TITLE).as_ptr());
+            if !hw.is_null() {
+                ShowWindow(hw, SW_RESTORE);
+                SetForegroundWindow(hw);
+            }
+            return false;
+        }
+    }
+    true
+}
+fn round_corners(window: &Window) {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    if let Ok(h) = window.window_handle() {
+        if let RawWindowHandle::Win32(w) = h.as_raw() {
+            let pref: u32 = 2; // DWMWCP_ROUND
+            unsafe {
+                DwmSetWindowAttribute(w.hwnd.get() as *mut c_void, 33, &pref as *const u32 as *const c_void, 4);
+            }
+        }
+    }
+}
+fn find_root() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        for dir in exe.ancestors() {
+            if dir.join("work").join("launch-protected-xcl.ps1").exists() {
+                return dir.to_path_buf();
+            }
+        }
+    }
+    PathBuf::from(r"D:\Leonida-AI-Handoff")
+}
+/// Runs a work\ script. `hidden`: no console window at all (PLAY: the game's own
+/// window is what the player sees). Otherwise a console that closes when the script
+/// ends (no -NoExit, so no window is left behind).
+fn run_script(work: &FsPath, file: &str, args: &[&str], hidden: bool) -> Option<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let script = work.join(file);
+    if !script.exists() {
+        return None;
+    }
+    std::process::Command::new("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script)
+        .args(args)
+        .current_dir(work)
+        .creation_flags(if hidden { CREATE_NO_WINDOW } else { CREATE_NEW_CONSOLE })
+        .spawn()
+        .ok()
+}
+fn build_tag(work: &FsPath, e: &Engine) -> String {
+    std::fs::read_to_string(work.join(e.git_head))
+        .ok()
+        .map(|s| s.trim().rsplit('/').next().unwrap_or("").to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "local".into())
+}
+
+// ---------------------------------------------------------------- launcher prefs (this PC)
+/// What the launcher itself does, kept per PC in %LOCALAPPDATA%\ProjectMK\launcher-settings.txt.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct LauncherPrefs {
+    /// The X button hides the launcher in the tray (hidden icons) instead of quitting.
+    close_to_tray: bool,
+    /// PLAY hides the launcher until the game closes.
+    hide_playing: bool,
+    /// The "still running in the tray" note has been shown once.
+    told: bool,
+}
+impl Default for LauncherPrefs {
+    fn default() -> Self {
+        LauncherPrefs { close_to_tray: true, hide_playing: true, told: false }
+    }
+}
+fn prefs_file() -> PathBuf {
+    PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("ProjectMK").join("launcher-settings.txt")
+}
+fn parse_prefs(text: &str) -> LauncherPrefs {
+    let mut p = LauncherPrefs::default();
+    for l in text.lines() {
+        let Some((k, v)) = l.trim().trim_start_matches('\u{feff}').split_once('=') else { continue };
+        let on = v.trim() == "1";
+        match k.trim() {
+            "close_to_tray" => p.close_to_tray = on,
+            "hide_while_playing" => p.hide_playing = on,
+            "tray_told" => p.told = on,
+            _ => {}
+        }
+    }
+    p
+}
+fn load_prefs() -> LauncherPrefs {
+    parse_prefs(&std::fs::read_to_string(prefs_file()).unwrap_or_default())
+}
+fn save_prefs(p: &LauncherPrefs) -> std::io::Result<()> {
+    let path = prefs_file();
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let b = |v: bool| if v { 1 } else { 0 };
+    std::fs::write(&path, format!("close_to_tray={}\nhide_while_playing={}\ntray_told={}\n", b(p.close_to_tray), b(p.hide_playing), b(p.told)))
+}
+
+// ---------------------------------------------------------------- tray (hidden icons)
+const TRAY_CLASS: &str = "ProjectMKTray";
+const WM_TRAY: u32 = 0x8000 + 1; // WM_APP + 1: the icon was clicked
+const WM_SHOW_ME: u32 = 0x8000 + 2; // WM_APP + 2: a second start asks this one to show itself
+/// What the tray asked for, read by the app: 1 show, 2 quit, 4 add the icon again (Explorer restarted).
+static TRAY_ASK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Wakes the event loop when the tray asks for something (it may be sleeping while hidden).
+static WAKE: std::sync::OnceLock<Mutex<winit::event_loop::EventLoopProxy<()>>> = std::sync::OnceLock::new();
+/// 0 shown, 1 hidden until a game closes, 2 hidden in the tray: the status thread looks less often.
+static HIDDEN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn tray_ask(bits: u32) {
+    TRAY_ASK.fetch_or(bits, Ordering::Relaxed);
+    if let Some(p) = WAKE.get() {
+        if let Ok(p) = p.lock() {
+            let _ = p.send_event(());
+        }
+    }
+}
+
+unsafe extern "system" fn tray_proc(h: *mut c_void, m: u32, w: usize, l: isize) -> isize {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    if m == WM_TRAY {
+        match (l & 0xFFFF) as u32 {
+            WM_LBUTTONUP | WM_LBUTTONDBLCLK => tray_ask(1),
+            WM_RBUTTONUP | WM_CONTEXTMENU => {
+                let menu = CreatePopupMenu();
+                AppendMenuW(menu, MF_STRING, 1, wide("Open Project MK").as_ptr());
+                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+                AppendMenuW(menu, MF_STRING, 2, wide("Quit").as_ptr());
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                // the menu closes when you click elsewhere only if this window is in front
+                SetForegroundWindow(h);
+                let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, 0, h, std::ptr::null());
+                PostMessageW(h, WM_NULL, 0, 0);
+                DestroyMenu(menu);
+                match cmd {
+                    1 => tray_ask(1),
+                    2 => tray_ask(2),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        return 0;
+    }
+    if m == WM_SHOW_ME {
+        tray_ask(1);
+        return 0;
+    }
+    let tc = TASKBAR_CREATED.load(Ordering::Relaxed);
+    if tc != 0 && m == tc {
+        tray_ask(4);
+        return 0;
+    }
+    DefWindowProcW(h, m, w, l)
+}
+
+/// The notification-area icon and the small hidden window that gets its clicks.
+struct Tray {
+    hwnd: *mut c_void,
+    icon: *mut c_void,
+}
+impl Tray {
+    fn new(text: &mut Text) -> Option<Tray> {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
+            let inst = GetModuleHandleW(std::ptr::null());
+            let class = wide(TRAY_CLASS);
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(tray_proc);
+            wc.hInstance = inst;
+            wc.lpszClassName = class.as_ptr();
+            RegisterClassW(&wc);
+            // a plain window that is never shown (a message-only one cannot own the tray menu)
+            let hwnd = CreateWindowExW(0, class.as_ptr(), wide(TITLE).as_ptr(), WS_POPUP, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null());
+            if hwnd.is_null() {
+                return None;
+            }
+            TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
+            let n = GetSystemMetrics(SM_CXSMICON).clamp(16, 64) as u32;
+            let png = make_icon(n, text).encode_png().ok()?;
+            let icon = CreateIconFromResourceEx(png.as_ptr(), png.len() as u32, 1, 0x0003_0000, n as i32, n as i32, LR_DEFAULTCOLOR);
+            let t = Tray { hwnd, icon };
+            t.add();
+            Some(t)
+        }
+    }
+    fn data(&self) -> windows_sys::Win32::UI::Shell::NOTIFYICONDATAW {
+        use windows_sys::Win32::UI::Shell::*;
+        let mut d: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+        d.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        d.hWnd = self.hwnd;
+        d.uID = 1;
+        d
+    }
+    fn add(&self) {
+        use windows_sys::Win32::UI::Shell::*;
+        let mut d = self.data();
+        d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        d.uCallbackMessage = WM_TRAY;
+        d.hIcon = self.icon;
+        let tip = wide("Project MK Launcher");
+        d.szTip[..tip.len().min(127)].copy_from_slice(&tip[..tip.len().min(127)]);
+        unsafe { Shell_NotifyIconW(NIM_ADD, &d) };
+    }
+    /// A one-time note by the clock: where the launcher went.
+    fn note(&self, title: &str, msg: &str) {
+        use windows_sys::Win32::UI::Shell::*;
+        let mut d = self.data();
+        d.uFlags = NIF_INFO;
+        let (t, m) = (wide(title), wide(msg));
+        d.szInfoTitle[..t.len().min(63)].copy_from_slice(&t[..t.len().min(63)]);
+        d.szInfo[..m.len().min(255)].copy_from_slice(&m[..m.len().min(255)]);
+        d.dwInfoFlags = NIIF_USER;
+        d.hBalloonIcon = self.icon;
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
+    }
+}
+impl Drop for Tray {
+    fn drop(&mut self) {
+        use windows_sys::Win32::UI::Shell::*;
+        let d = self.data();
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &d);
+            windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.hwnd);
+            if !self.icon.is_null() {
+                windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon(self.icon);
+            }
+        }
+    }
+}
+/// Gives back the memory Windows lets a hidden program keep (it comes back when shown).
+fn trim_memory() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
+}
+
+// ---------------------------------------------------------------- app
+struct App {
+    work: PathBuf,
+    status: Arc<Mutex<Status>>,
+    engine: Arc<AtomicUsize>,
+    /// Launcher time of the last REPOS check, the game-folder picker being open, its last look.
+    last_check: f32,
+    picker: Option<std::process::Child>,
+    /// Controller: in use (focus ring shown), focused control, which pad, last buttons, next scan / repeat.
+    pad_mode: bool,
+    focus: Option<&'static str>,
+    pad_idx: Option<u32>,
+    pad_prev: u16,
+    pad_scan: Instant,
+    pad_rep: Instant,
+    /// Last mouse or pad input; window focus and visibility (for the frame rate).
+    last_input: Instant,
+    focused: bool,
+    /// Ctrl held (Ctrl+V in the link box).
+    ctrl: bool,
+    occluded: bool,
+    snapshot: Option<PathBuf>,
+    window: Option<Rc<Window>>,
+    surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
+    r: Option<Renderer>,
+    start: Instant,
+    mouse: (f32, f32),
+    hover: Option<&'static str>,
+    down: Option<&'static str>,
+    next: Instant,
+    shown_window: bool,
+    override_until: f32,
+    override_game: bool,
+    override_pre: bool,
+    settings: SettingsUi,
+    /// Tray icon; hidden in the tray; a hide asked for (true: until the game closes);
+    /// hidden for a game: since when, and whether the game has been seen running.
+    tray: Option<Tray>,
+    hidden: bool,
+    pending_hide: Option<bool>,
+    game_wait: Option<(Instant, bool)>,
+}
+
+impl App {
+    /// Hides the window in the tray. Nothing is drawn and the controller is not read meanwhile.
+    fn hide(&mut self, for_game: bool) {
+        let Some(w) = &self.window else { return };
+        w.set_visible(false);
+        self.hidden = true;
+        HIDDEN.store(if for_game { 1 } else { 2 }, Ordering::Relaxed);
+        self.hover = None;
+        self.down = None;
+        self.pad_mode = false;
+        self.game_wait = if for_game { Some((Instant::now(), false)) } else { None };
+        if !for_game && !self.settings.l_saved.told {
+            if let Some(tr) = &self.tray {
+                tr.note("Project MK is still running", "It is in the hidden icons by the clock. Click it to open, right-click it to quit.");
+            }
+            let mut p = load_prefs();
+            p.told = true;
+            let _ = save_prefs(&p);
+            self.settings.l_saved.told = true;
+        }
+        trim_memory();
+    }
+    fn show(&mut self) {
+        let Some(w) = &self.window else { return };
+        w.set_visible(true);
+        w.set_minimized(false);
+        w.focus_window();
+        w.request_redraw();
+        self.hidden = false;
+        HIDDEN.store(0, Ordering::Relaxed);
+        self.game_wait = None;
+        self.next = Instant::now();
+        self.last_input = Instant::now();
+    }
+    /// What the tray icon asked for (open, quit, put the icon back after Explorer restarted).
+    fn tray_events(&mut self, el: &ActiveEventLoop) {
+        let ask = TRAY_ASK.swap(0, Ordering::Relaxed);
+        if ask & 4 != 0 {
+            if let Some(t) = &self.tray {
+                t.add();
+            }
+        }
+        if ask & 2 != 0 {
+            el.exit();
+            return;
+        }
+        if ask & 1 != 0 {
+            self.show();
+        }
+    }
+    fn t(&self) -> f32 {
+        self.start.elapsed().as_secs_f32()
+    }
+    fn action(&mut self, id: &'static str, el: &ActiveEventLoop) {
+        let t = self.t();
+        let work = self.work.clone();
+        let elist = engines();
+        let ei = self.engine.load(Ordering::Relaxed).min(elist.len() - 1);
+        let eng = elist[ei];
+        let r = self.r.as_mut().unwrap();
+        // VI-BR-PORT: after an update the shader cache moves to the new folder named in vibr-cache.txt.
+        let cache = std::fs::read_to_string(work.join("vibr-cache.txt")).ok().map(|s| s.trim().trim_start_matches('\u{feff}').to_string()).filter(|s| !s.is_empty());
+        let cache: &'static str = cache.map(leak).unwrap_or("vibr-cache-1129");
+        let with_cache = |args: &'static [&'static str]| -> Vec<&'static str> { args.iter().map(|a| if *a == "vibr-cache-1129" { cache } else { *a }).collect() };
+        let st = self.status.lock().unwrap().clone();
+        // a second action to run after this one (WHAT'S NEW > UPDATE NOW, HOME > REBUILD)
+        let mut follow: Option<&'static str> = None;
+        match id {
+            "close" => {
+                if self.settings.l_saved.close_to_tray && self.tray.is_some() && self.snapshot.is_none() {
+                    self.pending_hide = Some(false);
+                } else {
+                    r.close_at = t;
+                }
+            }
+            "min" => {
+                if let Some(w) = &self.window {
+                    w.set_minimized(true)
+                }
+            }
+            "play" => {
+                // The selected build, no time limit, in its own window. The launcher stays open
+                // so the live figures can be watched.
+                if st.any_game {
+                    r.toast("A GAME IS ALREADY RUNNING", t);
+                } else if run_script(&work, eng.play.0, &with_cache(eng.play.1), true).is_some() {
+                    r.toast(&format!("STARTING {}", eng.name), t);
+                    self.override_game = true;
+                    self.override_until = t + 5.0;
+                    if self.settings.l_saved.hide_playing && self.tray.is_some() {
+                        self.pending_hide = Some(true);
+                    }
+                } else {
+                    r.toast("LAUNCH SCRIPT NOT FOUND", t);
+                }
+            }
+            "preload" => {
+                if run_script(&work, eng.preload.0, &with_cache(eng.preload.1), false).is_some() {
+                    r.toast("PRELOAD STARTED", t);
+                    self.override_pre = true;
+                    self.override_until = t + 5.0;
+                } else {
+                    r.toast("LAUNCH SCRIPT NOT FOUND", t);
+                }
+            }
+            "build" => {
+                // the same job as REBUILD on the build's card (tracked there, one at a time)
+                follow = st.repos.iter().position(|row| row.name == eng.name).and_then(|i| REPO_UP.get(i).copied());
+            }
+            "nav_home" => {
+                self.settings.open = false;
+                self.settings.page = 0;
+            }
+            "nav_builds" | "nav_builds_up" | "change_build" => {
+                self.settings.open = false;
+                self.settings.page = 1;
+                let busy = st.repos.iter().any(|x| repo_busy(&x.state));
+                if t - self.last_check > 120.0 && !busy {
+                    self.last_check = t;
+                    run_script(&work, "mk-repos.ps1", &["-Check"], true);
+                }
+            }
+            _ if id.starts_with("card_") => {
+                // pick that build; HOME then shows it with PLAY
+                let i: usize = id[5..].parse().unwrap_or(99);
+                let name = st.repos.get(i).map(|x| x.name.clone());
+                if let Some(next) = name.and_then(|n| elist.iter().position(|e| e.name == n)) {
+                    self.engine.store(next, Ordering::Relaxed);
+                    let _ = std::fs::write(engine_file(&work), elist[next].name);
+                    let old = self.status.lock().unwrap().clone();
+                    *self.status.lock().unwrap() = Status { engine: next, repos: old.repos, adding: old.adding, drives: old.drives, lasts: old.lasts, ready: old.ready, any_game: old.any_game, ..Status::default() };
+                    r.toast(&format!("{} SELECTED", elist[next].name), t);
+                    self.settings.page = 0;
+                } else {
+                    r.toast("THAT BUILD HAS NO LAUNCH SETUP YET", t);
+                }
+            }
+            "repo_check" => {
+                self.last_check = t;
+                for row in self.status.lock().unwrap().repos.iter_mut().filter(|x| !repo_busy(&x.state)) {
+                    row.state = "CHECKING".into();
+                    row.pid = None;
+                    row.age = 0;
+                }
+                run_script(&work, "mk-repos.ps1", &["-Check"], true);
+                r.toast("CHECKING FOR UPDATES", t);
+            }
+            "repo_add" => {
+                // open the link box, already filled in if a GitHub link is copied
+                let clip = clipboard_text();
+                self.settings.add_text = if repo_link(&clip).is_some() { clip.trim().to_string() } else { String::new() };
+                self.settings.add_open = true;
+                // an old "could not add" message goes away once you try again
+                if !st.adding.as_ref().is_some_and(|a| repo_busy(&a.state)) {
+                    let _ = std::fs::remove_file(work.join("repo-status").join("_add.txt"));
+                    self.status.lock().unwrap().adding = None;
+                }
+            }
+            "add_paste" => {
+                let clip = clipboard_text();
+                if clip.trim().is_empty() {
+                    r.toast("NOTHING COPIED YET", t);
+                } else {
+                    self.settings.add_text = clip.trim().chars().take(300).collect();
+                }
+            }
+            "add_go" => {
+                if let Some((url, owner, repo)) = repo_link(&self.settings.add_text) {
+                    self.settings.add_open = false;
+                    self.status.lock().unwrap().adding = Some(RepoRow { name: "NEW BUILD".into(), state: "ADDING".into(), note: format!("downloading {owner}/{repo}"), ..RepoRow::default() });
+                    let _ = std::fs::write(work.join("repo-status").join("_add.txt"), format!("ADDING|0||downloading {owner}/{repo}|"));
+                    run_script(&work, "mk-repos.ps1", &["-Add", &url], true);
+                    r.toast(&format!("ADDING {}", repo.to_uppercase()), t);
+                }
+            }
+            "add_close" | "add_cancel" | "add_dim" => self.settings.add_open = false,
+            "gate_later" => self.settings.need_game = false,
+            "game_pick" => {
+                if self.picker.is_none() {
+                    self.picker = run_script(&work, "mk-repos.ps1", &["-PickGame"], true);
+                }
+            }
+            _ if id.starts_with("repo_up_") => {
+                let i: usize = id[8..].parse().unwrap_or(99);
+                let row = st.repos.get(i).cloned();
+                if let Some(row) = row.filter(|x| !repo_busy(&x.state)) {
+                    let new = row.state == "NEW";
+                    // Shown as working at once, so a second click does nothing (the script takes over in a moment).
+                    let _ = std::fs::write(work.join("repo-status").join(format!("{}.txt", row.name)), format!("UPDATING|0|{}|starting|", row.head));
+                    if let Some(x) = self.status.lock().unwrap().repos.get_mut(i) {
+                        x.state = "UPDATING".into();
+                        x.note = "starting".into();
+                        x.pid = None;
+                        x.age = 0;
+                    }
+                    let name = leak(row.name.clone());
+                    run_script(&work, "mk-repos.ps1", &[if new { "-Update" } else { "-Build" }, name], true);
+                    r.toast(&format!("{} {}", if new { "UPDATING" } else { "REBUILDING" }, row.name), t);
+                }
+            }
+            "settings" => {
+                self.settings.g_saved = load_game_settings();
+                self.settings.g_draft = self.settings.g_saved.clone();
+                self.settings.l_saved = load_prefs();
+                self.settings.l_draft = self.settings.l_saved;
+                self.settings.open = true;
+            }
+            "set_close" | "set_cancel" | "set_dim" => self.settings.open = false,
+            "l_close_0" | "l_close_1" => self.settings.l_draft.close_to_tray = id == "l_close_1",
+            "l_play_0" | "l_play_1" => self.settings.l_draft.hide_playing = id == "l_play_1",
+            "set_save" => match save_game_settings(&self.settings.g_draft).and_then(|_| save_prefs(&LauncherPrefs { told: load_prefs().told, ..self.settings.l_draft })) {
+                Ok(()) => {
+                    self.settings.g_saved = self.settings.g_draft.clone();
+                    self.settings.l_saved = self.settings.l_draft;
+                    self.settings.open = false;
+                    r.toast("SETTINGS SAVED", t);
+                }
+                Err(_) => r.toast("COULD NOT SAVE SETTINGS", t),
+            },
+            "g_s" | "g_x" => {
+                let d = &mut self.settings.g_draft;
+                d.series_x = id == "g_x";
+                // Series S has no ultra performance / DLAA picture: move to the nearest it has
+                if !d.series_x && !GDLSS_S.contains(&d.dlss) {
+                    d.dlss = if d.dlss == 1 { 2 } else { 4 };
+                }
+            }
+            "g_dlss_prev" | "g_dlss_next" => {
+                let d = &mut self.settings.g_draft;
+                let allowed: Vec<usize> = if d.series_x { (0..GDLSS.len()).collect() } else { GDLSS_S.to_vec() };
+                let i = allowed.iter().position(|v| *v == d.dlss).unwrap_or(0);
+                let n = allowed.len();
+                d.dlss = allowed[if id == "g_dlss_next" { (i + 1) % n } else { (i + n - 1) % n }];
+            }
+            _ if id.starts_with("news_") && id[5..].parse::<usize>().is_ok() => {
+                let i: usize = id[5..].parse().unwrap_or(0);
+                let name = st.repos.get(i).map(|r| r.name.clone()).unwrap_or_default();
+                self.settings.news_lines = load_news(&work, &name);
+                self.settings.news_idx = i;
+                self.settings.news_open = true;
+            }
+            "news_close" | "news_cancel" | "news_dim" => self.settings.news_open = false,
+            "news_update" => {
+                self.settings.news_open = false;
+                follow = REPO_UP.get(self.settings.news_idx).copied();
+            }
+            _ if id.starts_with("g_fg_") => self.settings.g_draft.fg = id[5..].parse::<u32>().unwrap_or(0).min(self.settings.fg_max),
+            _ if id.starts_with("g_res_") => self.settings.g_draft.res = id[6..].parse().unwrap_or(0),
+            _ if id.starts_with("g_fps_") => self.settings.g_draft.fps = id[6..].parse().unwrap_or(3),
+            "runs" => match newest(&runs_dir(&work, eng), eng.runs.1, true) {
+                Some(d) => {
+                    let _ = std::process::Command::new("explorer.exe").arg(d).spawn();
+                }
+                None => r.toast("NO RUNS YET", t),
+            },
+            _ => {}
+        }
+        if let Some(next) = follow {
+            self.action(next, el);
+        }
+    }
+    fn logical_mouse(&self) -> (f32, f32) {
+        let r = self.r.as_ref().unwrap();
+        (self.mouse.0 * W / r.pw as f32, self.mouse.1 * H / r.ph as f32)
+    }
+    fn redraw(&mut self, el: &ActiveEventLoop) {
+        let (Some(window), Some(surface), Some(r)) = (self.window.clone(), self.surface.as_mut(), self.r.as_mut()) else { return };
+        let t = self.start.elapsed().as_secs_f32();
+        let mut st = self.status.lock().unwrap().clone();
+        let ei = self.engine.load(Ordering::Relaxed).min(engines().len() - 1);
+        if st.engine != ei {
+            // The status thread has not looked at the newly selected engine yet.
+            st = Status { engine: ei, ready: st.ready, drives: st.drives, repos: st.repos, adding: st.adding, lasts: st.lasts, any_game: st.any_game, ..Status::default() };
+        }
+        // The game-folder picker: when it closes, look once at what was chosen.
+        if let Some(child) = self.picker.as_mut() {
+            if let Ok(Some(code)) = child.try_wait() {
+                self.picker = None;
+                let ok = game_folder_ok();
+                self.settings.need_game = !ok;
+                if ok && code.success() {
+                    r.toast("GAME FOLDER SAVED", t);
+                }
+            }
+        }
+        // Controller: the focused control looks hovered, and the ring follows it.
+        r.focus = if self.pad_mode { self.focus } else { None };
+        r.pad_hint = self.pad_mode && (self.pad_idx.is_some() || self.snapshot.is_some());
+        if t < self.override_until {
+            st.game |= self.override_game;
+            st.pre |= self.override_pre;
+        }
+        if r.close_at > 0.0 && t > r.close_at + 0.65 {
+            el.exit();
+            return;
+        }
+        let build = st.build.clone();
+        let hover = if self.pad_mode { self.focus } else { self.hover };
+        let pm = r.render(t, &st, hover, &build, &mut self.settings);
+        let (w, h) = (pm.width(), pm.height());
+        if let (Some(nw), Some(nh)) = (NonZeroU32::new(w), NonZeroU32::new(h)) {
+            let _ = surface.resize(nw, nh);
+            if let Ok(mut buf) = surface.buffer_mut() {
+                for (dst, px) in buf.iter_mut().zip(pm.pixels()) {
+                    *dst = ((px.red() as u32) << 16) | ((px.green() as u32) << 8) | px.blue() as u32;
+                }
+                let _ = buf.present();
+            }
+        }
+        if let Some(p) = &self.snapshot {
+            if t > 4.5 {
+                let _ = pm.save_png(p);
+                el.exit();
+            }
+        }
+        if !self.shown_window {
+            window.set_visible(true);
+            self.shown_window = true;
+        }
+        // keep the controller focus on something that is still there (pages and panels change)
+        if self.pad_mode {
+            let targets = self.nav_targets();
+            if !self.focus.is_some_and(|f| targets.iter().any(|h| h.0 == f)) {
+                self.focus = Self::default_focus(&targets);
+            }
+        }
+    }
+
+    /// What the controller can move between: the clickable controls of the top layer
+    /// (an open panel or the first-start box hides what is under it).
+    fn nav_targets(&self) -> Vec<(&'static str, f32, f32, f32, f32)> {
+        let Some(r) = self.r.as_ref() else { return Vec::new() };
+        let start = r.hits.iter().rposition(|h| matches!(h.id, "set_dim" | "news_dim" | "add_dim" | "gate_dim")).map(|i| i + 1).unwrap_or(0);
+        r.hits[start..]
+            .iter()
+            .filter(|h| h.on && !matches!(h.id, "min" | "close" | "set_panel" | "news_panel" | "add_panel" | "set_dim" | "news_dim" | "add_dim"))
+            .map(|h| (h.id, h.x, h.y, h.w, h.h))
+            .collect()
+    }
+    fn default_focus(targets: &[(&'static str, f32, f32, f32, f32)]) -> Option<&'static str> {
+        ["game_pick", "add_paste", "play", "card_0", "repo_add", "g_s", "news_update", "news_cancel"]
+            .iter()
+            .find_map(|p| targets.iter().find(|h| h.0 == *p).map(|h| h.0))
+            .or_else(|| targets.first().map(|h| h.0))
+    }
+    /// Moves the focus to the nearest control in a direction (1 up, 2 down, 4 left, 8 right).
+    fn pad_move(&mut self, dir: u16) {
+        let targets = self.nav_targets();
+        let Some(cur) = self.focus.and_then(|f| targets.iter().find(|h| h.0 == f).copied()) else {
+            self.focus = Self::default_focus(&targets);
+            return;
+        };
+        let (cx, cy) = (cur.1 + cur.3 / 2.0, cur.2 + cur.4 / 2.0);
+        let best = targets
+            .iter()
+            .filter(|h| h.0 != cur.0)
+            .filter_map(|h| {
+                // distance to the nearest edge along the move, the centre offset across it
+                let (hx, hy) = (h.1 + h.3 / 2.0, h.2 + h.4 / 2.0);
+                let (main, side) = match dir {
+                    1 => (cur.2 - (h.2 + h.4), (hx - cx).abs()),
+                    2 => (h.2 - (cur.2 + cur.4), (hx - cx).abs()),
+                    4 => (cur.1 - (h.1 + h.3), (hy - cy).abs()),
+                    _ => (h.1 - (cur.1 + cur.3), (hy - cy).abs()),
+                };
+                (main > -6.0).then_some((main.max(0.0) + side * 1.6, h.0))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        if let Some((_, id)) = best {
+            self.focus = Some(id);
+        }
+    }
+    /// Reads the first connected Xbox-style controller (only while the launcher has focus,
+    /// so playing the game never clicks anything here).
+    fn poll_pad(&mut self, el: &ActiveEventLoop) {
+        use windows_sys::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};
+        let now = Instant::now();
+        let mut s: XINPUT_STATE = unsafe { std::mem::zeroed() };
+        let idx = match self.pad_idx {
+            Some(i) if unsafe { XInputGetState(i, &mut s) } == 0 => i,
+            _ => {
+                // asking empty slots is slow: look for a controller every 2 s only
+                if now < self.pad_scan {
+                    return;
+                }
+                self.pad_scan = now + Duration::from_secs(2);
+                match (0..4u32).find(|&i| unsafe { XInputGetState(i, &mut s) } == 0) {
+                    Some(i) => i,
+                    None => {
+                        self.pad_idx = None;
+                        return;
+                    }
+                }
+            }
+        };
+        if self.pad_idx.is_none() {
+            // just connected: ignore what is already held
+            self.pad_idx = Some(idx);
+            self.pad_prev = s.Gamepad.wButtons;
+            return;
+        }
+        let g = s.Gamepad;
+        let mut b = g.wButtons;
+        const DZ: i16 = 18000;
+        if g.sThumbLY > DZ { b |= 1 }
+        if g.sThumbLY < -DZ { b |= 2 }
+        if g.sThumbLX < -DZ { b |= 4 }
+        if g.sThumbLX > DZ { b |= 8 }
+        let pressed = b & !self.pad_prev;
+        let mut dirs = pressed & 0xF;
+        let held = b & 0xF;
+        if pressed & 0xF != 0 {
+            self.pad_rep = now + Duration::from_millis(380);
+        } else if held != 0 && now >= self.pad_rep {
+            dirs = held;
+            self.pad_rep = now + Duration::from_millis(110);
+        }
+        self.pad_prev = b;
+        if dirs == 0 && pressed == 0 {
+            return;
+        }
+        self.last_input = now;
+        if !self.pad_mode {
+            // first press only wakes the focus ring
+            self.pad_mode = true;
+            self.focus = Self::default_focus(&self.nav_targets());
+            return;
+        }
+        for d in [1u16, 2, 4, 8] {
+            if dirs & d != 0 {
+                self.pad_move(d);
+            }
+        }
+        let st = self.status.lock().unwrap().clone();
+        if pressed & 0x1000 != 0 {
+            // A: press the focused control
+            if let Some(id) = self.focus.filter(|f| self.nav_targets().iter().any(|h| h.0 == *f)) {
+                self.action(id, el);
+            }
+        }
+        if pressed & 0x2000 != 0 {
+            // B: back out of whatever is open
+            if self.settings.add_open {
+                self.settings.add_open = false;
+            } else if self.settings.news_open {
+                self.settings.news_open = false;
+            } else if self.settings.open {
+                self.settings.open = false;
+            } else if self.settings.need_game {
+                self.settings.need_game = false;
+            } else if self.settings.page != 0 {
+                self.settings.page = 0;
+            }
+        }
+        if pressed & 0x0300 != 0 && !self.settings.need_game {
+            // LB / RB: HOME and BUILDS
+            self.settings.open = false;
+            self.settings.news_open = false;
+            self.action(if pressed & 0x0200 != 0 { "nav_builds" } else { "nav_home" }, el);
+        }
+        if pressed & 0x0010 != 0 && self.settings.page == 0 && !self.settings.open && st.ready && !st.game && !st.pre && !st.any_game {
+            // START: play
+            self.action("play", el);
+        }
+        if pressed & 0x8000 != 0 && !self.settings.need_game {
+            // Y: settings
+            self.settings.news_open = false;
+            self.action("settings", el);
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let mut text = Text::load();
+        let attrs = Window::default_attributes()
+            .with_title(TITLE)
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_visible(false)
+            .with_inner_size(LogicalSize::new(W as f64, H as f64))
+            .with_window_icon(window_icon(&mut text));
+        if self.snapshot.is_none() {
+            self.tray = Tray::new(&mut text);
+        }
+        let window = Rc::new(el.create_window(attrs).expect("window"));
+        if let Some(m) = window.current_monitor().or_else(|| window.primary_monitor()) {
+            let (ms, mp, ws) = (m.size(), m.position(), window.outer_size());
+            window.set_outer_position(PhysicalPosition::new(mp.x + (ms.width as i32 - ws.width as i32) / 2, mp.y + (ms.height as i32 - ws.height as i32) / 2));
+        }
+        round_corners(&window);
+        let ctx = softbuffer::Context::new(window.clone()).expect("softbuffer context");
+        let surface = softbuffer::Surface::new(&ctx, window.clone()).expect("softbuffer surface");
+        let size = window.inner_size();
+        self.r = Some(Renderer::new(size.width.max(1), size.height.max(1)));
+        self.surface = Some(surface);
+        self.window = Some(window);
+        self.start = Instant::now();
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
+        match ev {
+            WindowEvent::CloseRequested => {
+                if self.settings.l_saved.close_to_tray && self.tray.is_some() && self.snapshot.is_none() {
+                    self.pending_hide = Some(false);
+                } else {
+                    el.exit();
+                }
+            }
+            WindowEvent::RedrawRequested => self.redraw(el),
+            WindowEvent::Resized(size) => {
+                if size.width > 0 && size.height > 0 {
+                    if let Some(r) = &self.r {
+                        if r.pw != size.width || r.ph != size.height {
+                            let (toast, toast_t, close_at) = (r.toast.clone(), r.toast_t, r.close_at);
+                            let mut nr = Renderer::new(size.width, size.height);
+                            nr.toast = toast;
+                            nr.toast_t = toast_t;
+                            nr.close_at = close_at;
+                            self.r = Some(nr);
+                        }
+                    }
+                }
+            }
+            WindowEvent::Focused(f) => self.focused = f,
+            WindowEvent::Occluded(o) => self.occluded = o,
+            WindowEvent::CursorMoved { position, .. } => {
+                let moved = (position.x as f32 - self.mouse.0).abs() + (position.y as f32 - self.mouse.1).abs() > 2.0;
+                if moved {
+                    self.pad_mode = false;
+                    self.last_input = Instant::now();
+                }
+                self.mouse = (position.x as f32, position.y as f32);
+                let (x, y) = self.logical_mouse();
+                let hit = self.r.as_ref().and_then(|r| r.hit_at(x, y)).map(|h| (h.id, h.on));
+                self.hover = hit.map(|h| h.0);
+                if let Some(w) = &self.window {
+                    w.set_cursor(if matches!(hit, Some((_, true))) { CursorIcon::Pointer } else { CursorIcon::Default });
+                }
+            }
+            WindowEvent::CursorLeft { .. } => self.hover = None,
+            WindowEvent::ModifiersChanged(m) => self.ctrl = m.state().control_key(),
+            WindowEvent::KeyboardInput { event, .. } => {
+                use winit::keyboard::{Key, NamedKey};
+                if event.state != ElementState::Pressed {
+                    return;
+                }
+                self.last_input = Instant::now();
+                if self.settings.add_open {
+                    // typing into the link box
+                    let s = &mut self.settings;
+                    match &event.logical_key {
+                        Key::Named(NamedKey::Escape) => s.add_open = false,
+                        Key::Named(NamedKey::Enter) => self.action("add_go", el),
+                        Key::Named(NamedKey::Backspace) if self.ctrl => s.add_text.clear(),
+                        Key::Named(NamedKey::Backspace) => {
+                            s.add_text.pop();
+                        }
+                        Key::Character(ch) if self.ctrl && ch.eq_ignore_ascii_case("v") => self.action("add_paste", el),
+                        _ if !self.ctrl => {
+                            if let Some(text) = &event.text {
+                                for c in text.chars().filter(|c| !c.is_control() && !c.is_whitespace()) {
+                                    if s.add_text.chars().count() < 300 {
+                                        s.add_text.push(c);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                if event.logical_key == Key::Named(NamedKey::Escape) {
+                    self.settings.open = false;
+                    self.settings.news_open = false;
+                    self.settings.need_game = false;
+                }
+            }
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
+                self.last_input = Instant::now();
+                self.pad_mode = false;
+                let (x, y) = self.logical_mouse();
+                let hit = self.r.as_ref().and_then(|r| r.hit_at(x, y)).map(|h| (h.id, h.on));
+                match state {
+                    ElementState::Pressed => match hit {
+                        Some((id, _)) => self.down = Some(id),
+                        None => {
+                            if y < 64.0 {
+                                if let Some(w) = &self.window {
+                                    let _ = w.drag_window();
+                                }
+                            }
+                        }
+                    },
+                    ElementState::Released => {
+                        if let Some((id, true)) = hit {
+                            if self.down == Some(id) {
+                                self.action(id, el);
+                            }
+                        }
+                        self.down = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn user_event(&mut self, el: &ActiveEventLoop, _: ()) {
+        self.tray_events(el);
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        self.tray_events(el);
+        if let Some(for_game) = self.pending_hide.take() {
+            self.hide(for_game);
+        }
+        if self.hidden {
+            // In the tray: nothing to draw. Hidden for a game, look every 2 s whether it closed
+            // (or never started); otherwise sleep until the tray icon is clicked.
+            if let Some((since, seen)) = self.game_wait {
+                let game = self.status.lock().map(|s| s.any_game).unwrap_or(false);
+                if game {
+                    self.game_wait = Some((since, true));
+                } else if seen || since.elapsed() > Duration::from_secs(90) {
+                    self.show();
+                }
+            }
+            if self.hidden {
+                el.set_control_flow(if self.game_wait.is_some() { ControlFlow::WaitUntil(Instant::now() + Duration::from_secs(2)) } else { ControlFlow::Wait });
+                return;
+            }
+        }
+        let now = Instant::now();
+        if self.focused && self.shown_window {
+            self.poll_pad(el);
+        }
+        if !self.shown_window && self.window.is_some() {
+            // a hidden window gets no paint messages: draw the first frame directly, then show it
+            self.redraw(el);
+        } else if now >= self.next {
+            let minimized = self.window.as_ref().is_some_and(|w| w.is_minimized().unwrap_or(false));
+            if !minimized && !self.occluded {
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            // Frame rate: smooth while something moves or you are using it, slow when it just
+            // sits there, very slow behind the game (its live figures change every 1.5 s anyway).
+            let t = self.t();
+            let set = &self.settings;
+            let moving = t < 4.5
+                || self.r.as_ref().is_some_and(|r| r.close_at > 0.0 || t - r.toast_t < 3.0)
+                || (set.anim - if set.open { 1.0 } else { 0.0 }).abs() > 0.004
+                || (set.news_anim - if set.news_open { 1.0 } else { 0.0 }).abs() > 0.004
+                || set.add_open
+                || (set.page_anim - set.page as f32).abs() > 0.004;
+            let recent = now.duration_since(self.last_input) < Duration::from_secs(3);
+            let game = self.status.lock().map(|s| s.any_game).unwrap_or(false);
+            let ms = if minimized || self.occluded {
+                250
+            } else if !self.focused {
+                if game { 250 } else { 125 }
+            } else if moving || recent {
+                16
+            } else {
+                40
+            };
+            self.next = now + Duration::from_millis(ms);
+        }
+        // the controller is read every 16 ms while focused, whatever the frame rate
+        let wake = if self.focused { self.next.min(now + Duration::from_millis(16)) } else { self.next };
+        el.set_control_flow(ControlFlow::WaitUntil(wake));
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let root = find_root();
+    if let Some(i) = args.iter().position(|a| a == "--write-icon") {
+        let path = args.get(i + 1).map(PathBuf::from).unwrap_or_else(|| root.join("project-mk.ico"));
+        let mut text = Text::load();
+        let _ = write_ico(&make_icon(256, &mut text), &path);
+        return;
+    }
+    let snapshot = args.iter().position(|a| a == "--snapshot").and_then(|i| args.get(i + 1)).map(PathBuf::from);
+    if snapshot.is_none() && !single_instance() {
+        return;
+    }
+    let work = root.join("work");
+    let status = Arc::new(Mutex::new(Status::default()));
+    sync_engines(&work);
+    let engine = Arc::new(AtomicUsize::new(load_engine(&work)));
+    {
+        let (w, e, s) = (work.clone(), engine.clone(), status.clone());
+        std::thread::spawn(move || status_thread(w, e, s));
+    }
+    let gpu = gpu_name();
+    let settings = SettingsUi {
+        open: args.iter().any(|a| a == "--open-settings"),
+        anim: 0.0,
+        g_draft: load_game_settings(),
+        g_saved: load_game_settings(),
+        fg_max: fg_max(&gpu),
+        l_draft: load_prefs(),
+        l_saved: load_prefs(),
+        gpu,
+        news_open: args.iter().any(|a| a == "--news"),
+        news_anim: 0.0,
+        news_idx: 0,
+        add_open: args.iter().any(|a| a == "--add"),
+        add_anim: 0.0,
+        add_text: args.iter().position(|a| a == "--add-text").and_then(|i| args.get(i + 1)).cloned().unwrap_or_default(),
+        news_lines: if args.iter().any(|a| a == "--news") { load_news(&work, "VI-BR-PORT") } else { Vec::new() },
+        page: if args.iter().any(|a| a == "--open-repos" || a == "--builds") { 1 } else { 0 },
+        page_anim: if args.iter().any(|a| a == "--open-repos" || a == "--builds") { 1.0 } else { 0.0 },
+        need_game: !game_folder_ok() || args.iter().any(|a| a == "--first-run"),
+    };
+    // Look for updates once at every start (fetch only; nothing is changed until UPDATE is pressed).
+    if snapshot.is_none() {
+        run_script(&work, "mk-repos.ps1", &["-Check"], true);
+    }
+    let el = EventLoop::new().expect("event loop");
+    let _ = WAKE.set(Mutex::new(el.create_proxy()));
+    let mut app = App {
+        last_check: 0.0,
+        picker: None,
+        pad_mode: args.iter().any(|a| a == "--pad"),
+        focus: None,
+        pad_idx: None,
+        pad_prev: 0,
+        pad_scan: Instant::now(),
+        pad_rep: Instant::now(),
+        last_input: Instant::now(),
+        focused: true,
+        ctrl: false,
+        occluded: false,
+        work,
+        status,
+        engine,
+        snapshot,
+        window: None,
+        surface: None,
+        r: None,
+        start: Instant::now(),
+        mouse: (0.0, 0.0),
+        hover: None,
+        down: None,
+        next: Instant::now(),
+        shown_window: false,
+        override_until: 0.0,
+        override_game: false,
+        override_pre: false,
+        settings,
+        tray: None,
+        hidden: false,
+        pending_hide: None,
+        game_wait: None,
+    };
+    let _ = el.run_app(&mut app);
+}
