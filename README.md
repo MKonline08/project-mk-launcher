@@ -17,3 +17,7 @@ cargo build --release
 ```
 
 `build-launcher.ps1` builds it with a local toolchain kept next to this folder (`..\work\toolchain` and `..\work\victory-env`).
+
+## Updating and adding builds
+
+`work\mk-repos.ps1` does the work behind CHECK FOR UPDATES, UPDATE, REBUILD and ADD A BUILD. It goes in a `work` folder next to the launcher exe, the same as here.
