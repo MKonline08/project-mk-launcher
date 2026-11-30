@@ -4949,14 +4949,11 @@ fn main() {
     let mut install_mode = snapshot.is_some() && (args.iter().any(|a| a == "--install-screen") || (moved && installed.is_none()));
     if snapshot.is_none() {
         match &installed {
-            // A downloaded copy while Project MK is installed elsewhere: hand over to the installed
-            // one (updated with this exe first when this one is newer and it is not running).
+            // A downloaded copy while Project MK is installed elsewhere: open the installed one. It never
+            // copies itself over it (an unsigned exe replacing an installed program and its shortcuts looks
+            // like malware to Windows Defender): updates come from the setup or the launcher's UPDATE.
             Some(l) if !same_dir(l, &own) && !has_builds(&own) => {
-                let inst = l.join(EXE_NAME);
-                if newer_version(VERSION, &reg_get("DisplayVersion").unwrap_or_default()) && std::fs::copy(&me, &inst).is_ok() {
-                    register_install(l);
-                }
-                let _ = std::process::Command::new(&inst).current_dir(l).spawn();
+                let _ = std::process::Command::new(l.join(EXE_NAME)).current_dir(l).spawn();
                 return;
             }
             // the installed launcher: keep its Apps-list entry (version) current
