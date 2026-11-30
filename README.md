@@ -1,82 +1,278 @@
-# Project MK Launcher
+<div align="center">
 
-A launcher for VIctory builds. You can pick a build, play it, preload its shaders, update builds, add builds from GitHub and change game settings. It works with a controller.
+<img src="docs/banner.png" alt="Project MK Launcher" width="100%">
 
-## Install
+<br>
 
-1. Download **`Project-MK-Setup.exe`** from the latest release and run it. It is a normal Windows installer.
-2. Pick the install folder. It suggests the drive with the most free space, for example `D:\Project MK`. Builds you add go there too, about 10 GB each. If you already have a launcher folder with builds, it suggests that one, so nothing gets lost.
-3. Press **Install**, then **Finish**. That's when you get:
-   - Start menu and desktop shortcuts
-   - an entry in Windows' **Apps** list, which has an **Uninstall** button
-   - the launcher, started for you
+[![Latest release](https://img.shields.io/github/v/release/MKonline08/project-mk-launcher?style=for-the-badge&label=version&color=f2c878&labelColor=140f26)](https://github.com/MKonline08/project-mk-launcher/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/MKonline08/project-mk-launcher/total?style=for-the-badge&color=f2c878&labelColor=140f26)](https://github.com/MKonline08/project-mk-launcher/releases)
+![Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-f2c878?style=for-the-badge&labelColor=140f26&logo=windows&logoColor=white)
+![Controller](https://img.shields.io/badge/controller-ready-f2c878?style=for-the-badge&labelColor=140f26&logo=xbox&logoColor=white)
+![Rust](https://img.shields.io/badge/built%20with-Rust-f2c878?style=for-the-badge&labelColor=140f26&logo=rust&logoColor=white)
 
-   You can delete the setup file afterwards.
-   - Running the setup again updates the launcher in place. Your builds, saves and settings stay.
-   - Uninstalling removes the launcher and its shortcuts. Your builds, saves and backups stay in the folder.
-   - `Project-MK-Launcher.exe` is the launcher on its own, which is what in-app updates use. If you run it directly, it shows its own install screen.
-4. The first time, it asks for your game folder, which is the one with `game_scarlett_master.exe` in it. It only reads that folder and never changes anything in it.
-5. Go to **BUILDS**, then **ADD A BUILD**, and paste a build's GitHub link, for example `https://github.com/trustno1-coder/VIctory-NVIDIA`.
-   - If the PC doesn't have the build tools yet (Git, Rust and Visual Studio Build Tools), the panel shows **INSTALL TOOLS**. That button installs them with winget, Windows' own installer, which takes 10 to 30 minutes.
-   - The build then downloads, fetches NVIDIA's DLSS files and builds from source, which takes 10 to 20 minutes. Its card shows the progress.
-6. Pick the build's card and press **PLAY**.
+### Add a build with one link. Update it with one click. Play it from the couch.
 
-Each Windows user on the PC gets their own saves. When you close the launcher, it stays in the hidden icons by the clock and uses almost nothing. You can change that in Settings.
+<a href="https://github.com/MKonline08/project-mk-launcher/releases/latest"><img src="https://img.shields.io/badge/%E2%AC%87%20%20DOWNLOAD%20PROJECT%20MK-f2c878?style=for-the-badge&labelColor=140f26" height="44" alt="Download"></a>
 
-The first time you press PLAY, the launcher picks settings for your PC and preloads the build's shaders, then the game starts.
+<sub>Get <b>Project-MK-Setup.exe</b> from the latest release · free · open source</sub>
 
-## Managing builds
+<br><br>
 
-Each build card has a **MANAGE** button. It opens a panel with:
+<img src="docs/home.png" alt="Project MK Launcher home screen" width="88%">
 
-- **Last run:** what went wrong, if anything, in plain words. For example: out of memory (0x8007000E), the graphics card stopped, a crash, or an error code. **OPEN LOG** opens the run's log.
-- **Saves:**
-  - **BACK UP NOW** makes a zip backup.
-  - **RESTORE** puts a backup back.
-  - **BRING IN SAVES** copies saves into the build. They can come from VIctory's own saves, another build, a folder or a zip.
-  - A backup is also made before every update, rebuild, restore, import or delete. The last 10 are kept in the `backups` folder.
-- **DELETE BUILD:** press it twice. It backs up the build's saves, then deletes the build's folder. A folder the launcher didn't make is only taken off the list.
+</div>
 
-## Memory warnings
+<br>
 
-- **Page file:** if it's small for your RAM, HOME shows **PAGE FILE TOO SMALL**. Click it for the steps, and it opens Windows' Virtual memory settings.
-- **During play:** if memory gets nearly full, a note by the clock tells you to save and restart the game.
-- **Shader workers:** the number is set from your RAM: 4 on 32 GB, 8 on 48 GB, 12 on 64 GB or more. A `VICTORY_PIPELINE_WORKERS=` line in `%LOCALAPPDATA%\victory\victory-settings.txt` overrides it.
+## ✨ Why it's nice
 
-## Settings
+<table>
+<tr>
+<td width="50%" valign="top">
 
-**GAME tab:** the F1 menu settings, plus **BEST SETTINGS FOR THIS PC**, which picks them from your card, screen and RAM and shows why. Nothing changes until you press SAVE.
+### 🔗 Paste a link, get a build
+Copy a build's GitHub link and paste it in. The launcher downloads it, compiles it on your PC and adds it to your list. If the build tools are missing, it installs those too.
 
-**LAUNCHER tab:**
-- what the X and PLAY do (the tray)
-- how many old run logs to keep (10, 30 or all)
-- where new builds go (pick a big drive, not a OneDrive folder)
+</td>
+<td width="50%" valign="top">
 
-The launcher remembers its folder for each Windows user. If you run a copy of the exe from somewhere else, it still finds your builds.
+### ⚡ One-click updates
+It checks every build when it starts, shows **what's new**, and backs up your saves before updating. The launcher updates itself too.
 
-## Launcher updates
+</td>
+</tr>
+<tr>
+<td valign="top">
 
-Each time the launcher checks for build updates (when it starts, and with CHECK FOR UPDATES), it also looks at this repo's latest release. If that release is newer than the running launcher, a **NEW LAUNCHER** card shows in the sidebar. Press **UPDATE** and it downloads the new exe, swaps it in and restarts, then deletes the old exe. Your settings, saves and builds stay as they are.
+### 🎮 Made for a controller
+The whole launcher works with an Xbox-style pad, so you can go from the couch to in-game without touching the mouse.
 
-To put out an update:
-1. Raise `version` in `Cargo.toml`, for example to 1.5.0.
-2. Build it.
-3. Build the setup with `setup\build-setup.ps1`. It packs the launcher inside it.
-4. Make a GitHub release tagged `v1.5.0`. Attach `Project-MK-Launcher.exe` first and `Project-MK-Setup.exe` second.
+</td>
+<td valign="top">
 
-## What's in here
+### 🧠 Best settings for your PC
+It reads your graphics card, screen and RAM, then picks DLSS, console mode and frame generation for you. It also tells you *why* it picked each one.
 
-- `src/main.rs` is the launcher (Rust: winit, softbuffer and tiny-skia).
-- `setup/` is the installer (Rust and plain Windows controls), with the launcher packed inside.
-- `embed/` holds the scripts built into the exe, which it unpacks into `work` on first start:
-  - `mk-repos.ps1` checks for updates, updates, rebuilds, adds and deletes builds, backs up and brings in saves, and installs the tools.
-  - `launch-victorynvidia.ps1` starts VIctory-NVIDIA and the builds you add.
-  - `launch-vibr.ps1` starts VI-BR-PORT.
+</td>
+</tr>
+<tr>
+<td valign="top">
 
-## Build from source
+### 💾 Your saves are safe
+- Every build has its own saves, and so does every Windows user.
+- Saves are backed up before every update, rebuild and delete.
+- You can restore a backup or bring saves in from anywhere.
 
+</td>
+<td valign="top">
+
+### 🩺 Problems in plain words
+If the game crashes, it tells you why, for example *"out of memory"* or *"the graphics card stopped"*. It also warns you before the page file becomes a problem.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 🔒 Hands off your game
+It **only reads** your game folder. It never changes, moves or uploads anything in it.
+
+</td>
+<td valign="top">
+
+### 🪶 Light as air
+Close it and it waits in the tray at **0% CPU**. Press PLAY and it gets out of the way until you're done.
+
+</td>
+</tr>
+</table>
+
+> [!IMPORTANT]
+> **You need your own copy of the game.** Project MK doesn't include, download or share any game files.
+
+<br>
+
+## 🚀 Get going in 4 steps
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**1 · Install**
+
+Download **`Project-MK-Setup.exe`** from the [latest release](https://github.com/MKonline08/project-mk-launcher/releases/latest) and run it.
+
+1. Pick a folder on a big drive. Each build is about 10 GB.
+2. Press **Install**, then **Finish**.
+
+You get desktop and Start menu shortcuts, and it shows in Windows' Apps list like any other app.
+
+</td>
+<td width="50%"><img src="docs/setup.png" alt="Setup"></td>
+</tr>
+<tr>
+<td valign="top">
+
+**2 · Point it at your game**
+
+On first start, pick the folder that has `game_scarlett_master.exe` in it. That's all it needs from you.
+
+</td>
+<td><img src="docs/first.png" alt="Choose game folder"></td>
+</tr>
+<tr>
+<td valign="top">
+
+**3 · Add a build**
+
+1. Go to **BUILDS**, then **ADD A BUILD**.
+2. Paste a link, for example:
+   ```
+   https://github.com/trustno1-coder/VIctory-NVIDIA
+   ```
+
+The first time, **INSTALL TOOLS** sets up Git, Rust and Visual Studio Build Tools with winget, Windows' own installer. That takes 10 to 30 minutes, once. Compiling the build then takes 10 to 20 minutes.
+
+</td>
+<td><img src="docs/add.png" alt="Add a build"></td>
+</tr>
+<tr>
+<td valign="top">
+
+**4 · Press PLAY**
+
+The first run picks settings for your PC and preloads the shaders, so later runs start faster and stutter less.
+
+</td>
+<td><img src="docs/builds.png" alt="Builds"></td>
+</tr>
+</table>
+
+> [!TIP]
+> If Windows says *"Windows protected your PC"*, click **More info**, then **Run anyway**. The app isn't code-signed yet (signing costs money), so Windows doesn't recognize it.
+
+<br>
+
+## 🎮 Controller
+
+<div align="center">
+
+| | | | | |
+|:---:|:---:|:---:|:---:|:---:|
+| **Ⓐ** | **Ⓑ** | **LB / RB** | **Ⓨ** | **☰ Start** |
+| Select | Back | Switch pages | Settings | **Play** |
+
+</div>
+
+<br>
+
+## ⚙️ Settings
+
+<img src="docs/settings.png" align="right" width="48%" alt="Settings">
+
+**GAME:** the same settings as the in-game F1 menu.
+- Console mode (Series S or Series X)
+- DLSS quality
+- Frame generation (RTX 40 and newer)
+- Output size
+- FPS cap
+
+Hit **BEST SETTINGS FOR THIS PC** and it fills them in for you, with the reasons. Nothing changes until you press **SAVE**.
+
+**LAUNCHER:**
+- Hide to the tray, or close for real
+- How many run logs to keep
+- Where new builds go
+
+**MANAGE** (on every build card):
+- What went wrong last run, and the log
+- Back up, restore or bring in saves
+- Delete the build (your saves are backed up first)
+
+<br clear="right">
+
+<br>
+
+## 🛠️ Troubleshooting
+
+<details>
+<summary><b>Black screen or freezing after a while (32 GB of RAM or less)</b></summary>
+<br>
+Your page file is probably too small. HOME shows <b>PAGE FILE TOO SMALL</b> when it is. Click it and the launcher walks you through the fix and opens the right Windows setting.
+</details>
+
+<details>
+<summary><b>A build won't compile</b></summary>
+<br>
+
+- Open **MANAGE**, then **OPEN LOG**, to see the reason.
+- Check that **INSTALL TOOLS** finished.
+- Check that the builds drive has at least 15 GB free.
+</details>
+
+<details>
+<summary><b>"That folder is in OneDrive"</b></summary>
+<br>
+OneDrive would upload every build, about 10 GB each. Pick a folder outside it, for example <code>D:\Project MK</code>.
+</details>
+
+<details>
+<summary><b>I closed it and now it won't open</b></summary>
+<br>
+It's waiting in the tray. Click <b>^</b> by the clock and look for the gold <b>MK</b>. Starting it again brings it back too.
+</details>
+
+<details>
+<summary><b>How do I uninstall it?</b></summary>
+<br>
+Go to Windows Settings, then <b>Apps</b>, then <b>Project MK Launcher</b>, then <b>Uninstall</b>. Your builds, saves and backups stay in the install folder, so delete it yourself if you want them gone.
+</details>
+
+<details>
+<summary><b>Something else</b></summary>
+<br>
+<a href="https://github.com/MKonline08/project-mk-launcher/issues">Open an issue</a>. Say what you see and paste the <b>OPEN LOG</b> text.
+</details>
+
+<br>
+
+## 🧑‍💻 For developers
+
+<details>
+<summary><b>Build from source · repo layout · releasing</b></summary>
+<br>
+
+| Path | What |
+|---|---|
+| `src/main.rs` | The launcher. Rust with winit, softbuffer and tiny-skia, and no web view. |
+| `embed/` | PowerShell scripts built into the exe and unpacked into `work\` (updates, builds, saves, tools, launching). |
+| `setup/` | The installer: native Windows controls, with the launcher packed inside. |
+
+```powershell
+cargo build --release                 # the launcher
+cd setup; cargo build --release       # the installer (build the launcher first)
 ```
-cargo build --release
-```
 
-`build-launcher.ps1` does the same with a toolchain kept next to this folder.
+`build-launcher.ps1` and `setup/build-setup.ps1` do the same with a toolchain kept next to the repo. The setup script also adds the icon and version info.
+
+**Releasing**
+1. Bump `version` in `Cargo.toml`.
+2. Build the launcher, then the setup.
+3. Tag `vX.Y.Z`.
+4. Attach `Project-MK-Launcher.exe` **first**, then `Project-MK-Setup.exe`. In-app updates download the launcher exe.
+
+**Files on a PC:** `%LOCALAPPDATA%\ProjectMK\` holds the launcher settings, the game folder and `start-log.txt`. `%LOCALAPPDATA%\victory\victory-settings.txt` holds the game settings.
+</details>
+
+<br>
+
+---
+
+<div align="center">
+<sub>
+Fan-made and not affiliated with or endorsed by any game publisher or NVIDIA.<br>
+No game code or game files are included. Builds compile from their own public source on your PC.
+</sub>
+<br><br>
+<img src="https://img.shields.io/badge/MK-f2c878?style=for-the-badge&labelColor=140f26" alt="MK">
+</div>
