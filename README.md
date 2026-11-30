@@ -4,9 +4,12 @@ A launcher for VIctory builds. You can pick a build, play it, preload its shader
 
 ## Install
 
-1. Download `Project-MK-Launcher.exe` from the latest release.
-2. Put it in its own folder on a drive with plenty of space, for example `D:\Project MK`. The builds you add go next to it, in a `Repos` folder, and each one needs about 10 GB.
-3. Run it. It sets up its own `work` folder there.
+1. Download `Project-MK-Launcher.exe` from the latest release and run it.
+2. It asks where to install. It suggests the drive with the most free space, for example `D:\Project MK`. Builds you add go there too, about 10 GB each.
+3. Press **INSTALL**. It copies itself there and adds Start menu and desktop shortcuts. It also shows up in Windows' **Apps** list, which has an **Uninstall** button. After that, open it from the shortcut. You can delete the downloaded exe.
+   - Running a downloaded exe again just opens the installed launcher. If the download is newer, it updates the installed one first.
+   - Uninstalling removes the launcher and its shortcuts. Your builds, saves and backups stay in the folder.
+   - A launcher set up before 1.4.0, in a folder with builds, turns itself into an install in that same folder.
 4. The first time, it asks for your game folder, which is the one with `game_scarlett_master.exe` in it. It only reads that folder and never changes anything in it.
 5. Go to **BUILDS**, then **ADD A BUILD**, and paste a build's GitHub link, for example `https://github.com/trustno1-coder/VIctory-NVIDIA`.
    - If the PC doesn't have the build tools yet (Git, Rust and Visual Studio Build Tools), the panel shows **INSTALL TOOLS**. That button installs them with winget, Windows' own installer, which takes 10 to 30 minutes.
@@ -51,9 +54,9 @@ The launcher remembers its folder for each Windows user. If you run a copy of th
 Each time the launcher checks for build updates (when it starts, and with CHECK FOR UPDATES), it also looks at this repo's latest release. If that release is newer than the running launcher, a **NEW LAUNCHER** card shows in the sidebar. Press **UPDATE** and it downloads the new exe, swaps it in and restarts, then deletes the old exe. Your settings, saves and builds stay as they are.
 
 To put out an update:
-1. Raise `version` in `Cargo.toml`, for example to 1.4.0.
+1. Raise `version` in `Cargo.toml`, for example to 1.5.0.
 2. Build it.
-3. Make a GitHub release tagged `v1.4.0` with the exe attached.
+3. Make a GitHub release tagged `v1.5.0` with the exe attached.
 
 ## What's in here
 

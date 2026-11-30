@@ -1357,6 +1357,10 @@ struct SettingsUi {
     root: PathBuf,
     repos: PathBuf,
     onedrive: bool,
+    /// A fresh download: the install screen (where to install), and what went wrong installing.
+    install_mode: bool,
+    install_dir: String,
+    inst_err: String,
 }
 #[cfg(test)]
 mod tests {
@@ -2029,6 +2033,51 @@ impl Renderer {
         let st = self.text.shape(F::Bold, label, 12.0, 2.2);
         draw_shape(pm, &st, x + (w - st.width) / 2.0, y + h / 2.0 + 5.0, &solid(cg(255.0 * a, INK)), ts);
         self.hits.push(Hit { id, x, y, w, h, on });
+    }
+
+    /// A fresh download: where to install it (shortcuts and an Apps-list entry come with it).
+    fn install_gate(&mut self, pm: &mut Pixmap, t: f32, hover: Option<&'static str>, set: &mut SettingsUi, ts: Transform) {
+        fill(pm, rect_path(0.0, 64.0, W, H - 64.0), &solid(c(225.0, 4, 3, 12)), ts);
+        fill(pm, rect_path(0.0, 0.0, W, 64.0), &solid(c(120.0, 4, 3, 12)), ts);
+        self.hits.push(Hit { id: "inst_dim", x: 0.0, y: 64.0, w: W, h: H - 64.0, on: false });
+        let (bw, bh) = (620.0, 360.0);
+        let (bx, by) = ((W - bw) / 2.0, (H - bh) / 2.0 + 10.0);
+        fill(pm, rrect(bx, by, bw, bh, 6.0), &lin(0.0, by, 0.0, by + bh, &[(0.0, c(255.0, 20, 16, 38)), (1.0, c(255.0, 10, 8, 22))]), ts);
+        stroke(pm, rrect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 6.0), 1.0, cg(160.0, GOLD), ts);
+        let head = self.text.shape(F::Heavy, "INSTALL PROJECT MK", 30.0, 1.6);
+        draw_shape(pm, &head, bx + (bw - head.width) / 2.0, by + 60.0, &solid(c(255.0, 255, 255, 255)), ts);
+        let lines = ["Pick where it goes. Builds you add are kept there too,", "about 10 GB each, so a big drive is best.", "You get a Start menu and desktop shortcut, and it shows in Windows' Apps list."];
+        for (k, l) in lines.iter().enumerate() {
+            let s = self.text.shape(F::Ui, l, 13.5, 0.2);
+            draw_shape(pm, &s, bx + (bw - s.width) / 2.0, by + 94.0 + k as f32 * 21.0, &solid(c(215.0, 196, 192, 214)), ts);
+        }
+        let (fx, fy, fw) = (bx + 40.0, by + 172.0, bw - 80.0);
+        let lb = self.text.shape(F::Bold, "INSTALL FOLDER", 10.0, 2.4);
+        draw_shape(pm, &lb, fx, fy, &solid(cg(220.0, GOLD)), ts);
+        fill(pm, rrect(fx, fy + 12.0, fw - 110.0, 40.0, 3.0), &solid(c(220.0, 6, 5, 14)), ts);
+        stroke(pm, rrect(fx + 0.5, fy + 12.5, fw - 111.0, 39.0, 3.0), 1.0, cg(140.0, GOLD), ts);
+        let dir = set.install_dir.clone();
+        let sh = self.fit(F::Ui, &dir, 14.5, fw - 140.0);
+        draw_shape(pm, &sh, fx + 14.0, fy + 38.0, &solid(c(240.0, 255, 255, 255)), ts);
+        self.button_ghost(pm, ts, "inst_change", fx + fw - 100.0, fy + 12.0, 100.0, 40.0, "CHANGE", true, hover, 1.0);
+        let (msg, red) = if !set.inst_err.is_empty() {
+            (set.inst_err.clone(), true)
+        } else if in_onedrive(FsPath::new(&dir)) {
+            ("That folder is in OneDrive, which would upload every build. Pick another.".to_string(), true)
+        } else {
+            let drive = dir.get(..3).unwrap_or("C:\\").to_string();
+            (format!("{:.0} GB free on {}", disk(&drive).0, &drive[..2]), false)
+        };
+        let ms = self.fit(F::Ui, &msg, 12.5, fw);
+        draw_shape(pm, &ms, fx, fy + 74.0, &solid(if red { c(235.0, 255, 140, 146) } else { c(170.0, 196, 192, 214) }), ts);
+        let pulse = 0.5 + 0.5 * (t * 2.6).sin();
+        let (pw, ph) = (260.0, 46.0);
+        let (px, py) = (bx + (bw - pw) / 2.0, by + bh - 76.0);
+        for j in [2.0f32, 1.0] {
+            let g = j * (2.0 + 2.0 * pulse);
+            fill(pm, rrect(px - g, py - g, pw + 2.0 * g, ph + 2.0 * g, 3.0 + g), &solid(cg(18.0, GOLD)), ts);
+        }
+        self.button_gold(pm, ts, "inst_go", px, py, pw, ph, "INSTALL", !dir.is_empty(), hover, 1.0);
     }
 
     /// First start: nothing works until the game folder is chosen.
@@ -2942,7 +2991,9 @@ impl Renderer {
         self.news_drawer(pm, st, hover, set, ts);
         self.manage_drawer(pm, t, st, hover, set, ts);
         self.add_drawer(pm, t, st, hover, set, ts);
-        if set.need_game {
+        if set.install_mode {
+            self.install_gate(pm, t, hover, set, ts);
+        } else if set.need_game {
             self.game_gate(pm, t, hover, ts);
         }
 
@@ -3007,6 +3058,151 @@ fn window_icon(text: &mut Text) -> Option<Icon> {
 }
 
 // ---------------------------------------------------------------- Windows bits
+// ---------------------------------------------------------------- install (like any Windows app)
+/// Its entry in Windows' Apps list (per user, so no admin is needed).
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\ProjectMKLauncher";
+const EXE_NAME: &str = "Project MK Launcher.exe";
+fn reg_get(name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let mut buf = [0u16; 1024];
+    let mut len = (buf.len() * 2) as u32;
+    let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, wide(UNINSTALL_KEY).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr() as *mut c_void, &mut len) };
+    (r == 0).then(|| String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)])).filter(|s| !s.is_empty())
+}
+/// The installed launcher's folder, if one is installed and its exe is still there.
+fn installed_dir() -> Option<PathBuf> {
+    reg_get("InstallLocation").map(PathBuf::from).filter(|d| d.join(EXE_NAME).is_file())
+}
+fn same_dir(a: &FsPath, b: &FsPath) -> bool {
+    let n = |p: &FsPath| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().trim_end_matches('\\').to_lowercase();
+    n(a) == n(b)
+}
+/// Writes the Apps-list entry (name, version, icon, uninstall command, size).
+fn register_install(dir: &FsPath) {
+    use windows_sys::Win32::System::Registry::{RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ};
+    let exe = dir.join(EXE_NAME);
+    let ico = dir.join("project-mk.ico");
+    let mut hk: HKEY = std::ptr::null_mut();
+    unsafe {
+        if RegCreateKeyExW(HKEY_CURRENT_USER, wide(UNINSTALL_KEY).as_ptr(), 0, std::ptr::null(), REG_OPTION_NON_VOLATILE, KEY_WRITE, std::ptr::null(), &mut hk, std::ptr::null_mut()) != 0 {
+            return;
+        }
+        let sz = |name: &str, v: &str| {
+            let w = wide(v);
+            RegSetValueExW(hk, wide(name).as_ptr(), 0, REG_SZ, w.as_ptr() as *const u8, (w.len() * 2) as u32);
+        };
+        let dw = |name: &str, v: u32| {
+            RegSetValueExW(hk, wide(name).as_ptr(), 0, REG_DWORD, &v as *const u32 as *const u8, 4);
+        };
+        sz("DisplayName", "Project MK Launcher");
+        sz("DisplayVersion", VERSION);
+        sz("Publisher", "Project MK");
+        sz("InstallLocation", &dir.to_string_lossy());
+        sz("DisplayIcon", &if ico.exists() { ico.to_string_lossy().into_owned() } else { exe.to_string_lossy().into_owned() });
+        sz("UninstallString", &format!("\"{}\" --uninstall", exe.to_string_lossy()));
+        sz("URLInfoAbout", "https://github.com/MKonline08/project-mk-launcher");
+        dw("NoModify", 1);
+        dw("NoRepair", 1);
+        dw("EstimatedSize", (std::fs::metadata(&exe).map(|m| m.len()).unwrap_or(0) / 1024) as u32);
+        RegCloseKey(hk);
+    }
+}
+/// A PowerShell command run hidden, waited for (shortcuts, uninstall clean-up).
+fn ps_hidden(cmd: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd])
+        .creation_flags(0x0800_0000)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+/// Start menu and desktop shortcuts to the installed launcher, with its icon.
+fn make_shortcuts(dir: &FsPath) -> bool {
+    let exe = ps_quote(&dir.join(EXE_NAME).to_string_lossy());
+    let ico = ps_quote(&dir.join("project-mk.ico").to_string_lossy());
+    let wd = ps_quote(&dir.to_string_lossy());
+    ps_hidden(&format!(
+        "$w = New-Object -ComObject WScript.Shell; foreach ($p in [Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop')) {{ $s = $w.CreateShortcut((Join-Path $p 'Project MK Launcher.lnk')); $s.TargetPath = {exe}; $s.WorkingDirectory = {wd}; $s.IconLocation = {ico}; $s.Description = 'Project MK Launcher'; $s.Save() }}"
+    ))
+}
+/// Installs into `dir`: the exe, its icon, shortcuts and the Apps-list entry. Builds, saves and
+/// the work folder are made there when the installed launcher runs.
+fn install_to(dir: &FsPath, text: &mut Text) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("COULD NOT MAKE THAT FOLDER ({})", e.kind()))?;
+    let dest = dir.join(EXE_NAME);
+    let me = std::env::current_exe().map_err(|_| "COULD NOT FIND THIS EXE".to_string())?;
+    if !same_dir(&me, &dest) {
+        std::fs::copy(&me, &dest).map_err(|e| format!("COULD NOT COPY THE LAUNCHER ({})", e.kind()))?;
+    }
+    let _ = write_ico(&make_icon(256, text), &dir.join("project-mk.ico"));
+    register_install(dir);
+    make_shortcuts(dir);
+    Ok(dest)
+}
+/// Where to suggest installing: the fixed drive with the most free space (C: only when it is
+/// the only one with room), in a "Project MK" folder.
+fn default_install_dir() -> PathBuf {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    let mask = unsafe { GetLogicalDrives() };
+    let mut best: Option<(char, f64)> = None;
+    for l in (0..26u8).filter(|i| mask & (1 << i) != 0).map(|i| (b'A' + i) as char) {
+        if unsafe { GetDriveTypeW(wide(&format!("{l}:\\")).as_ptr()) } != 3 {
+            continue;
+        }
+        let free = disk(&format!("{l}:\\")).0;
+        let score = if l == 'C' { free - 40.0 } else { free };
+        if best.is_none_or(|b| score > b.1) {
+            best = Some((l, score));
+        }
+    }
+    PathBuf::from(format!("{}:\\Project MK", best.map(|b| b.0).unwrap_or('C')))
+}
+/// `--uninstall` (Windows' Apps list): removes the launcher, its shortcuts and its entry. Builds,
+/// saves and backups stay in the folder (they can be 10 GB a build and are yours to delete).
+fn uninstall(quiet: bool) {
+    use windows_sys::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_TOPMOST, MB_YESNO};
+    let dir = reg_get("InstallLocation").map(PathBuf::from).or_else(|| std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf()))).unwrap_or_default();
+    let ask = format!("Remove Project MK Launcher?\n\nYour builds, saves and backups stay in:\n{}\n\nDelete that folder yourself if you want them gone too.", dir.display());
+    if !quiet && unsafe { MessageBoxW(std::ptr::null_mut(), wide(&ask).as_ptr(), wide("Uninstall Project MK Launcher").as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) } != IDYES {
+        return;
+    }
+    unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(UNINSTALL_KEY).as_ptr()) };
+    let _ = std::fs::remove_file(home_file());
+    let exe = dir.join(EXE_NAME);
+    // close any other running launcher, then (after this one ends) delete the exe and the shortcuts
+    let cmd = format!(
+        "Get-Process -Name 'Project MK Launcher' -ErrorAction SilentlyContinue | Where-Object {{ $_.Id -ne {pid} -and $_.Path -eq {exe} }} | Stop-Process -Force; foreach ($p in [Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop')) {{ Remove-Item -LiteralPath (Join-Path $p 'Project MK Launcher.lnk') -Force -ErrorAction SilentlyContinue }}; Wait-Process -Id {pid} -Timeout 20 -ErrorAction SilentlyContinue; foreach ($f in {exe}, ({exe} + '.old'), {ico}) {{ Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }}",
+        pid = std::process::id(),
+        exe = ps_quote(&exe.to_string_lossy()),
+        ico = ps_quote(&dir.join("project-mk.ico").to_string_lossy()),
+    );
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &cmd]).creation_flags(0x0800_0000).spawn();
+    }
+    if quiet {
+        return;
+    }
+    let done = format!("Project MK Launcher was removed.\n\nYour builds and saves are still in:\n{}", dir.display());
+    unsafe { MessageBoxW(std::ptr::null_mut(), wide(&done).as_ptr(), wide("Project MK Launcher").as_ptr(), MB_OK | MB_ICONINFORMATION | MB_TOPMOST) };
+}
+/// Waits (up to 10 s) for the process that started this one to end, so the two never overlap.
+fn wait_for_pid(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !h.is_null() {
+            WaitForSingleObject(h, 10_000);
+            CloseHandle(h);
+        }
+    }
+}
+
 fn single_instance() -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -3396,6 +3592,9 @@ struct App {
     mem_told: bool,
     last_delete: String,
     start_note: Option<String>,
+    /// Install screen: its folder picker while open; the installed exe to start once this one has closed.
+    inst_pick: Option<std::process::Child>,
+    launch_after: Option<PathBuf>,
 }
 
 impl App {
@@ -3472,6 +3671,7 @@ impl App {
             return;
         }
         match id {
+            "close" if self.settings.install_mode => r.close_at = t,
             "close" => {
                 if self.settings.l_saved.close_to_tray && self.tray.is_some() && self.snapshot.is_none() {
                     self.pending_hide = Some(false);
@@ -3642,6 +3842,34 @@ impl App {
                     r.close_at = t + 0.8;
                 } else {
                     r.toast("COULD NOT START THE UPDATE", t);
+                }
+            }
+            "inst_change" => {
+                if self.inst_pick.is_none() {
+                    use std::os::windows::process::CommandExt;
+                    let cmd = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Pick where Project MK goes (a big drive: builds are about 10 GB each).'; $d.ShowNewFolderButton = $true; if ($d.ShowDialog((New-Object System.Windows.Forms.Form -Property @{ TopMost = $true })) -eq 'OK') { [Console]::Out.Write($d.SelectedPath) }";
+                    self.inst_pick = std::process::Command::new("powershell")
+                        .args(["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-Command", cmd])
+                        .stdout(std::process::Stdio::piped())
+                        .creation_flags(0x0800_0000)
+                        .spawn()
+                        .ok();
+                }
+            }
+            "inst_go" => {
+                let dir = PathBuf::from(self.settings.install_dir.trim());
+                if in_onedrive(&dir) {
+                    self.settings.inst_err = "PICK A FOLDER OUTSIDE ONEDRIVE".into();
+                } else {
+                    let mut text = Text::load();
+                    match install_to(&dir, &mut text) {
+                        Ok(exe) => {
+                            r.toast("INSTALLED. STARTING PROJECT MK", t);
+                            self.launch_after = Some(exe);
+                            r.close_at = t + 0.6;
+                        }
+                        Err(e) => self.settings.inst_err = e,
+                    }
                 }
             }
             _ if id.starts_with("mng_") => {
@@ -3838,6 +4066,23 @@ impl App {
                 }
             }
         }
+        // Install folder picker: a chosen folder that already has things in it gets a "Project MK" folder inside.
+        if let Some(child) = self.inst_pick.as_mut() {
+            if let Ok(Some(_)) = child.try_wait() {
+                let mut out = String::new();
+                if let Some(mut so) = child.stdout.take() {
+                    let _ = so.read_to_string(&mut out);
+                }
+                self.inst_pick = None;
+                let p = PathBuf::from(out.trim());
+                if !out.trim().is_empty() {
+                    let empty = std::fs::read_dir(&p).map(|mut d| d.next().is_none()).unwrap_or(true);
+                    let named = p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("Project MK"));
+                    self.settings.install_dir = if empty || named { p } else { p.join("Project MK") }.to_string_lossy().into_owned();
+                    self.settings.inst_err.clear();
+                }
+            }
+        }
         // BUILDS FOLDER picker: when it closes, show what was chosen.
         if let Some(child) = self.builds_pick.as_mut() {
             if let Ok(Some(code)) = child.try_wait() {
@@ -3916,7 +4161,7 @@ impl App {
     /// (an open panel or the first-start box hides what is under it).
     fn nav_targets(&self) -> Vec<(&'static str, f32, f32, f32, f32)> {
         let Some(r) = self.r.as_ref() else { return Vec::new() };
-        let start = r.hits.iter().rposition(|h| matches!(h.id, "set_dim" | "news_dim" | "add_dim" | "gate_dim" | "m_dim")).map(|i| i + 1).unwrap_or(0);
+        let start = r.hits.iter().rposition(|h| matches!(h.id, "set_dim" | "news_dim" | "add_dim" | "gate_dim" | "m_dim" | "inst_dim")).map(|i| i + 1).unwrap_or(0);
         r.hits[start..]
             .iter()
             .filter(|h| h.on && !matches!(h.id, "min" | "close" | "set_panel" | "news_panel" | "add_panel" | "set_dim" | "news_dim" | "add_dim" | "m_panel" | "m_dim"))
@@ -3924,7 +4169,7 @@ impl App {
             .collect()
     }
     fn default_focus(targets: &[(&'static str, f32, f32, f32, f32)]) -> Option<&'static str> {
-        ["game_pick", "add_paste", "play", "card_0", "repo_add", "set_tab_0", "m_backup", "news_update", "news_cancel"]
+        ["inst_go", "game_pick", "add_paste", "play", "card_0", "repo_add", "set_tab_0", "m_backup", "news_update", "news_cancel"]
             .iter()
             .find_map(|p| targets.iter().find(|h| h.0 == *p).map(|h| h.0))
             .or_else(|| targets.first().map(|h| h.0))
@@ -4071,7 +4316,7 @@ impl ApplicationHandler for App {
             .with_visible(false)
             .with_inner_size(LogicalSize::new(W as f64, H as f64))
             .with_window_icon(window_icon(&mut text));
-        if self.snapshot.is_none() {
+        if self.snapshot.is_none() && !self.settings.install_mode {
             self.tray = Tray::new(&mut text);
         }
         let window = Rc::new(el.create_window(attrs).expect("window"));
@@ -4290,15 +4535,70 @@ fn main() {
         return;
     }
     let snapshot = args.iter().position(|a| a == "--snapshot").and_then(|i| args.get(i + 1)).map(PathBuf::from);
+    if args.iter().any(|a| a == "--uninstall") {
+        uninstall(args.iter().any(|a| a == "--quiet"));
+        return;
+    }
+    // --install-to <folder>: install without the screen (scripts, tests)
+    if let Some(dir) = args.iter().position(|a| a == "--install-to").and_then(|i| args.get(i + 1)) {
+        let mut text = Text::load();
+        std::process::exit(if install_to(FsPath::new(dir), &mut text).is_ok() { 0 } else { 1 });
+    }
+    // started by the install screen: let it close first
+    if let Some(pid) = args.iter().position(|a| a == "--wait-pid").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()) {
+        wait_for_pid(pid);
+    }
+    let me = std::env::current_exe().unwrap_or_default();
+    let exe_dir = me.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    // the folder this exe would use on its own (not the remembered one)
+    let own = if moved { exe_dir.clone() } else { root.clone() };
+    let installed = installed_dir();
+    let mut install_mode = snapshot.is_some() && args.iter().any(|a| a == "--install-screen");
+    if snapshot.is_none() {
+        match &installed {
+            // A downloaded copy while Project MK is installed elsewhere: hand over to the installed
+            // one (updated with this exe first when this one is newer and it is not running).
+            Some(l) if !same_dir(l, &own) && !has_builds(&own) => {
+                let inst = l.join(EXE_NAME);
+                if newer_version(VERSION, &reg_get("DisplayVersion").unwrap_or_default()) && std::fs::copy(&me, &inst).is_ok() {
+                    register_install(l);
+                }
+                let _ = std::process::Command::new(&inst).current_dir(l).spawn();
+                return;
+            }
+            // the installed launcher: keep its Apps-list entry (version) current
+            Some(l) if same_dir(l, &own) => register_install(l),
+            _ => {}
+        }
+        if installed.is_none() && !moved {
+            if has_builds(&root) || root.join("work").join("mk-repos.ps1").exists() {
+                // set up before installs existed (or kept where it is): make it a normal install in place
+                if same_dir(&exe_dir, &root) {
+                    let named = root.join(EXE_NAME);
+                    if !named.exists() {
+                        let _ = std::fs::rename(&me, &named);
+                    }
+                    if named.exists() {
+                        let mut text = Text::load();
+                        let _ = install_to(&root, &mut text);
+                    }
+                }
+            } else {
+                // a fresh download: ask where to install first
+                install_mode = true;
+            }
+        }
+    }
     if snapshot.is_none() && !single_instance() {
         return;
     }
     let work = root.join("work");
-    unpack_scripts(&work);
     let status = Arc::new(Mutex::new(Status::default()));
-    sync_engines(&work);
-    let engine = Arc::new(AtomicUsize::new(load_engine(&work)));
-    {
+    let engine = Arc::new(AtomicUsize::new(0));
+    if !install_mode {
+        unpack_scripts(&work);
+        sync_engines(&work);
+        engine.store(load_engine(&work), Ordering::Relaxed);
         let (w, e, s) = (work.clone(), engine.clone(), status.clone());
         std::thread::spawn(move || status_thread(w, e, s));
     }
@@ -4321,7 +4621,7 @@ fn main() {
         news_lines: if args.iter().any(|a| a == "--news") { load_news(&work, "VI-BR-PORT") } else { Vec::new() },
         page: if args.iter().any(|a| a == "--open-repos" || a == "--builds") { 1 } else { 0 },
         page_anim: if args.iter().any(|a| a == "--open-repos" || a == "--builds") { 1.0 } else { 0.0 },
-        need_game: !game_folder_ok() || args.iter().any(|a| a == "--first-run"),
+        need_game: !install_mode && (!game_folder_ok() || args.iter().any(|a| a == "--first-run")),
         tools_missing: missing_tools(&work),
         tools_busy: false,
         tab: if args.iter().any(|a| a == "--launcher-tab") { 1 } else { 0 },
@@ -4333,9 +4633,12 @@ fn main() {
         repos: repos_root(&root),
         onedrive: in_onedrive(&repos_root(&root)),
         root: root.clone(),
+        install_mode,
+        install_dir: default_install_dir().to_string_lossy().into_owned(),
+        inst_err: String::new(),
     };
     // Look for updates once at every start (fetch only; nothing is changed until UPDATE is pressed).
-    if snapshot.is_none() {
+    if snapshot.is_none() && !install_mode {
         run_script(&work, "mk-repos.ps1", &["-Check"], true);
     }
     let el = EventLoop::new().expect("event loop");
@@ -4379,6 +4682,13 @@ fn main() {
         mem_told: false,
         last_delete: String::new(),
         start_note: moved.then(|| "USING YOUR BUILDS FROM THE LAST FOLDER THE LAUNCHER RAN IN".to_string()),
+        inst_pick: None,
+        launch_after: None,
     };
     let _ = el.run_app(&mut app);
+    // installed: start the installed launcher (it waits for this one to be gone)
+    if let Some(exe) = app.launch_after.take() {
+        drop(app);
+        let _ = std::process::Command::new(&exe).args(["--wait-pid", &std::process::id().to_string()]).current_dir(exe.parent().unwrap_or(FsPath::new("."))).spawn();
+    }
 }
