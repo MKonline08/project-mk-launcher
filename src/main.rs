@@ -1361,6 +1361,8 @@ struct SettingsUi {
     install_mode: bool,
     install_dir: String,
     inst_err: String,
+    /// The launcher folder that already has your builds (a download run while one is set up).
+    home_builds: Option<String>,
 }
 #[cfg(test)]
 mod tests {
@@ -2064,6 +2066,8 @@ impl Renderer {
             (set.inst_err.clone(), true)
         } else if in_onedrive(FsPath::new(&dir)) {
             ("That folder is in OneDrive, which would upload every build. Pick another.".to_string(), true)
+        } else if set.home_builds.as_deref().is_some_and(|h| same_dir(FsPath::new(h), FsPath::new(&dir))) {
+            ("Your builds and saves are here: installing here keeps them all.".to_string(), false)
         } else {
             let drive = dir.get(..3).unwrap_or("C:\\").to_string();
             (format!("{:.0} GB free on {}", disk(&drive).0, &drive[..2]), false)
@@ -3135,7 +3139,19 @@ fn install_to(dir: &FsPath, text: &mut Text) -> Result<PathBuf, String> {
     let dest = dir.join(EXE_NAME);
     let me = std::env::current_exe().map_err(|_| "COULD NOT FIND THIS EXE".to_string())?;
     if !same_dir(&me, &dest) {
-        std::fs::copy(&me, &dest).map_err(|e| format!("COULD NOT COPY THE LAUNCHER ({})", e.kind()))?;
+        // an older launcher still open (in the tray) would keep its exe locked and stay in front: close it
+        ps_hidden(&format!(
+            "Get-Process -Name 'Project MK Launcher', 'Project-MK-Launcher', 'project-mk-launcher' -ErrorAction SilentlyContinue | Where-Object Id -ne {} | Stop-Process -Force; Start-Sleep -Milliseconds 600",
+            std::process::id()
+        ));
+        let mut tries = 0;
+        while let Err(e) = std::fs::copy(&me, &dest) {
+            tries += 1;
+            if tries >= 10 {
+                return Err(format!("COULD NOT COPY THE LAUNCHER ({})", e.kind()));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
     }
     let _ = write_ico(&make_icon(256, text), &dir.join("project-mk.ico"));
     register_install(dir);
@@ -4553,7 +4569,7 @@ fn main() {
     // the folder this exe would use on its own (not the remembered one)
     let own = if moved { exe_dir.clone() } else { root.clone() };
     let installed = installed_dir();
-    let mut install_mode = snapshot.is_some() && args.iter().any(|a| a == "--install-screen");
+    let mut install_mode = snapshot.is_some() && (args.iter().any(|a| a == "--install-screen") || (moved && installed.is_none()));
     if snapshot.is_none() {
         match &installed {
             // A downloaded copy while Project MK is installed elsewhere: hand over to the installed
@@ -4570,8 +4586,12 @@ fn main() {
             Some(l) if same_dir(l, &own) => register_install(l),
             _ => {}
         }
-        if installed.is_none() && !moved {
-            if has_builds(&root) || root.join("work").join("mk-repos.ps1").exists() {
+        if installed.is_none() {
+            if moved {
+                // a download while your builds are in another launcher folder: offer to install
+                // there (it replaces the old launcher and keeps everything)
+                install_mode = true;
+            } else if has_builds(&root) || root.join("work").join("mk-repos.ps1").exists() {
                 // set up before installs existed (or kept where it is): make it a normal install in place
                 if same_dir(&exe_dir, &root) {
                     let named = root.join(EXE_NAME);
@@ -4589,7 +4609,8 @@ fn main() {
             }
         }
     }
-    if snapshot.is_none() && !single_instance() {
+    // the install screen runs even while an older launcher is open (installing closes that one)
+    if snapshot.is_none() && !install_mode && !single_instance() {
         return;
     }
     let work = root.join("work");
@@ -4634,7 +4655,8 @@ fn main() {
         onedrive: in_onedrive(&repos_root(&root)),
         root: root.clone(),
         install_mode,
-        install_dir: default_install_dir().to_string_lossy().into_owned(),
+        install_dir: if moved { root.to_string_lossy().into_owned() } else { default_install_dir().to_string_lossy().into_owned() },
+        home_builds: moved.then(|| root.to_string_lossy().into_owned()),
         inst_err: String::new(),
     };
     // Look for updates once at every start (fetch only; nothing is changed until UPDATE is pressed).
