@@ -4,3 +4,4 @@ setup/target/
 setup/setup.res
 setup/setup.rc
 setup/setup.ico
+*.exe
