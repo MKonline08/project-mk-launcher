@@ -8,7 +8,7 @@
 #   On Series S: performance = 960x540 inside, balanced = 1113x626, quality = 1280x720, off = the title's own upscaler.
 param([int]$Seconds = 0, [string]$Console = 'series-s', [switch]$Warm, [string]$Extra = '',
       [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Dlss = 'performance',
-      [string]$Base = $PSScriptRoot, [string]$Repo = '')
+      [string]$Base = $PSScriptRoot, [string]$Repo = '', [switch]$PreloadFirst)
 $limit = if ($Seconds -le 0) { [double]::MaxValue } else { $Seconds }
 $ErrorActionPreference = 'Stop'
 # -Base / -Repo: a fork added in the launcher's REPOS panel (own cache, data and runs under -Base).
@@ -51,6 +51,16 @@ $dataDir = Get-UserData (Join-Path $base 'data')
 # F1 menu: what it saved, applied over this script's defaults at every start (same file and rules as
 # `victory play`, apps\victory\src\play.rs settings()). The menu writes %LOCALAPPDATA%\victory\victory-settings.txt.
 $preloadAsked = $env:VICTORY_PRELOAD -eq '1'     # F1 "PRELOAD SHADERS" restarts us with this set
+# -PreloadFirst (the launcher's PLAY): a build never preloaded preloads its shaders first, then plays.
+if ($PreloadFirst -and -not $Warm -and -not (Get-ChildItem -LiteralPath (Join-Path $base 'runs') -Directory -ErrorAction SilentlyContinue |
+        Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'warm-shaders.log') })) {
+    $preloadAsked = $true
+    "First PLAY of this build: preloading its shaders first, then the game starts."
+}
+# Pipeline workers by RAM: each builds shaders at once and takes memory; 12 ran a 32 GB PC out of
+# memory (black screen, 0x8007000E). A VICTORY_PIPELINE_WORKERS line in the settings file wins.
+$ramGB = [math]::Round((Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).TotalPhysicalMemory / 1GB)
+$workers = if ($ramGB -ge 60) { 12 } elseif ($ramGB -ge 44) { 8 } elseif ($ramGB -ge 28) { 4 } else { 2 }
 $menuFile = Join-Path $env:LOCALAPPDATA 'victory\victory-settings.txt'
 $menu = [ordered]@{}
 if (Test-Path $menuFile) {
@@ -102,9 +112,9 @@ try {
         VICTORY_EARLY_DEPTH = '1'
         VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
         VICTORY_PIPELINE_BOOK = '1'
-        # 29 Nov combine (55d06914) base set additions; 12 pipeline workers on more than 16 GB of RAM (this PC: 32 GB)
+        # 29 Nov combine (55d06914) base set additions; pipeline workers by RAM (above)
         VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'; VICTORY_HELPER_PRIORITY = '1'
-        VICTORY_PIPELINE_LOWEST = '0'; VICTORY_PIPELINE_WORKERS = '12'; VICTORY_PIPELINE_SLOW = '0'
+        VICTORY_PIPELINE_LOWEST = '0'; VICTORY_PIPELINE_WORKERS = [string]$workers; VICTORY_PIPELINE_SLOW = '0'
         # Memory stack (on by default upstream since 63b902f): unused texture slots given back, allocators trimmed, small buffers packed
         VICTORY_SLOT_EVICT = '1'; VICTORY_ALLOCATOR_TRIM = '1'; VICTORY_BUDGET_PACK = '1'
         RUST_LOG = 'info'
@@ -137,6 +147,7 @@ try {
         if ($k -like 'VICTORY_MENU_*') { continue }
         if ($menu[$k] -eq '') { $settings.Remove($k) } else { $settings[$k] = $menu[$k] }
     }
+    "Pipeline workers: $($settings.VICTORY_PIPELINE_WORKERS) $(if ($menu.Contains('VICTORY_PIPELINE_WORKERS')) { '(from the settings file)' } else { "(for $ramGB GB of RAM)" })"
     if ($settings.VICTORY_MOUSE_CAPTURE -eq '1' -and -not $settings.ContainsKey('VICTORY_MOUSE_WARP')) { $settings.VICTORY_MOUSE_WARP = '1' }
     # Mouse and keyboard (F1, MOUSE AND KEYBOARD = VICTORY_MNK=1; since 9ce3cf9): keys and sensitivity in
     # %LOCALAPPDATA%\victory\bindings.ini, written from the repo's defaults the first time (as `victory play` does).
@@ -149,7 +160,9 @@ try {
     # For the menu: where it saves, how "SAVE AND RESTART" starts us again, and the current choices.
     $settings.VICTORY_MENU_FILE = $menuFile
     $settings.VICTORY_MENU_PLAY = $PSCommandPath
-    $settings.VICTORY_MENU_ARGS = ''
+    # an added build restarts with its own folders (without them, F1 SAVE AND RESTART ran the default build)
+    $q = { param($s) "'" + ($s -replace "'", "''") + "'" }
+    $settings.VICTORY_MENU_ARGS = if ($Repo) { "-Base $(& $q $base) -Repo $(& $q $Repo)" } else { '' }
     $settings.VICTORY_MENU_CONSOLE = $Console
     $settings.VICTORY_MENU_RES = $res
     $settings.VICTORY_MENU_S_RES = if ($Dlss -ne 'off') { $sRes } else { '720' }
@@ -173,6 +186,7 @@ try {
     $p = Start-Process -FilePath $victory -WorkingDirectory $repo `
         -ArgumentList @('run', ('"' + $game + '"'), '--console', $Console, '--execute') `
         -RedirectStandardOutput (Join-Path $run 'stdout.log') -RedirectStandardError (Join-Path $run 'stderr.log') -PassThru
+    $null = $p.Handle   # kept open so the exit code can be read when it ends (else it reads empty)
     "Started pid $($p.Id) at $(Get-Date -Format T)."
     $start = Get-Date
     while (-not $p.HasExited -and ((Get-Date) - $start).TotalSeconds -lt $limit) { Start-Sleep -Seconds 5 }

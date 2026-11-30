@@ -339,7 +339,12 @@ fn sync_engines(work: &FsPath) {
     };
     let mut list = ENGINE_LIST.write().unwrap();
     let mut changed = false;
-    if work.join("VI-BR-PORT").join(".git").exists() && !list.iter().any(|e| e.name == VIBR.name) {
+    // a build taken off the list (DELETE BUILD) goes from the launcher too
+    let before = list.len();
+    list.retain(|e| e.name == NO_BUILD.name || rows.iter().any(|f| f[0] == e.name));
+    changed |= list.len() != before;
+    let vibr_row = rows.iter().any(|f| f[3] == "vibr");
+    if vibr_row && work.join("VI-BR-PORT").join(".git").exists() && !list.iter().any(|e| e.name == VIBR.name) {
         list.push(&VIBR);
         changed = true;
     }
@@ -398,6 +403,129 @@ fn game_folder_ok() -> bool {
     std::fs::read_to_string(game_folder_file())
         .map(|s| PathBuf::from(s.trim().trim_start_matches('\u{feff}').trim()).join("game_scarlett_master.exe").exists())
         .unwrap_or(false)
+}
+fn mk_dir() -> PathBuf {
+    PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("ProjectMK")
+}
+/// Where new builds go: the folder picked in SETTINGS > LAUNCHER (per Windows user), else <root>\Repos.
+fn repos_root(root: &FsPath) -> PathBuf {
+    std::fs::read_to_string(mk_dir().join("builds-folder.txt"))
+        .ok()
+        .map(|s| PathBuf::from(s.trim().trim_start_matches('\u{feff}').trim()))
+        .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+        .unwrap_or_else(|| root.join("Repos"))
+}
+/// Whether a folder is inside OneDrive (it would try to upload builds of about 10 GB each).
+fn in_onedrive(p: &FsPath) -> bool {
+    let p = p.to_string_lossy().to_lowercase();
+    ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"].iter().filter_map(|k| std::env::var(k).ok()).filter(|v| !v.trim().is_empty()).any(|od| {
+        let od = od.trim_end_matches('\\').to_lowercase();
+        p == od || p.starts_with(&(od + "\\"))
+    })
+}
+/// The launcher folder last used with builds in it (%LOCALAPPDATA%\ProjectMK\launcher-home.txt), so a
+/// copy of the exe run from somewhere else still finds them.
+fn home_file() -> PathBuf {
+    mk_dir().join("launcher-home.txt")
+}
+fn has_builds(root: &FsPath) -> bool {
+    std::fs::read_to_string(root.join("work").join("launcher-repos.txt"))
+        .map(|t| t.lines().map(|l| l.trim().trim_start_matches('\u{feff}')).any(|l| !l.starts_with('#') && l.split('|').count() >= 4))
+        .unwrap_or(false)
+}
+/// RAM and commit (RAM plus page file) in GB: total RAM, free RAM, commit limit, commit free.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct Mem {
+    ram: f32,
+    ram_free: f32,
+    limit: f32,
+    commit_free: f32,
+}
+fn mem_now() -> Mem {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return Mem::default();
+    }
+    let gb = |v: u64| v as f32 / 1_073_741_824.0;
+    Mem { ram: gb(m.ullTotalPhys), ram_free: gb(m.ullAvailPhys), limit: gb(m.ullTotalPageFile), commit_free: gb(m.ullAvailPageFile) }
+}
+impl Mem {
+    /// A page file too small for this much RAM: the game can run out of commit (0x8007000E) and go black.
+    fn page_small(&self) -> bool {
+        self.ram > 0.0 && self.limit < self.ram * 1.9
+    }
+    /// Close to full while playing: Windows starts paging and the frame rate drops a lot.
+    fn nearly_full(&self) -> bool {
+        self.ram > 0.0 && (self.ram_free < 1.0 || (self.limit - self.commit_free) > 0.9 * self.limit)
+    }
+}
+/// Deletes a build's oldest run folders past `keep` (0: keep all). The newest one that preloaded
+/// shaders stays, since it shows the build was preloaded.
+fn clean_runs(dir: &FsPath, prefix: &str, keep: usize) {
+    if keep == 0 {
+        return;
+    }
+    let mut runs: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().starts_with(prefix) && e.path().is_dir())
+                .filter_map(|e| Some((e.metadata().and_then(|m| m.modified()).ok()?, e.path())))
+                .collect()
+        })
+        .unwrap_or_default();
+    if runs.len() <= keep {
+        return;
+    }
+    runs.sort_by_key(|r| std::cmp::Reverse(r.0));
+    let warm = runs.iter().find(|r| r.1.join("warm-shaders.log").exists()).map(|r| r.1.clone());
+    for (_, p) in runs.into_iter().skip(keep) {
+        if Some(&p) != warm.as_ref() {
+            let _ = std::fs::remove_dir_all(&p);
+        }
+    }
+}
+/// Why a run went wrong, in plain words, from its log and result (empty: nothing found).
+fn diagnose_text(log: &str, result: &str) -> String {
+    let oom = log.matches("0x8007000e").count() + log.matches("0x8007000E").count();
+    let low = log.to_lowercase();
+    if oom >= 10 {
+        return "OUT OF MEMORY (0x8007000E): THE PAGE FILE IS TOO SMALL".into();
+    }
+    if low.contains("device removed") || low.contains("0x887a0005") || low.contains("0x887a0006") || low.contains("0x887a0007") {
+        return "THE GRAPHICS CARD STOPPED (DEVICE REMOVED OR HUNG)".into();
+    }
+    if log.contains("unhandled exception") {
+        return "THE GAME CRASHED".into();
+    }
+    // result.json: {"exitCode": 3221225477, "expired": false, ...}
+    let code = result.split("\"exitCode\"").nth(1).and_then(|r| r.trim_start_matches([':', ' ']).split([',', '}', '\r', '\n']).next()).map(str::trim).unwrap_or("");
+    if let Ok(n) = code.parse::<i64>() {
+        if n != 0 && !result.contains("\"expired\":  true") && !result.contains("\"expired\": true") {
+            return format!("THE GAME CLOSED WITH CODE 0x{:08X}", n as u32);
+        }
+    }
+    String::new()
+}
+/// A problem from diagnose_text as one plain sentence with what to do about it.
+fn problem_sentence(p: &str) -> String {
+    if p.starts_with("OUT OF MEMORY") {
+        "Ran out of memory (0x8007000E). A bigger page file fixes it.".into()
+    } else if p.starts_with("THE GRAPHICS CARD") {
+        "The graphics card stopped (device removed). Update the driver or try Series S.".into()
+    } else if p.starts_with("THE GAME CRASHED") {
+        "The game crashed. OPEN LOG shows where.".into()
+    } else if let Some(code) = p.strip_prefix("THE GAME CLOSED WITH CODE ") {
+        format!("The game closed with error {code}. OPEN LOG shows why.")
+    } else {
+        p.to_string()
+    }
+}
+fn diagnose(run: &FsPath) -> String {
+    let log = read_tail(&run.join("stderr.log"), 4 << 20);
+    let result = std::fs::read_to_string(run.join("result.json")).unwrap_or_default();
+    diagnose_text(&log, &result)
 }
 const REPO_UP: [&str; 6] = ["repo_up_0", "repo_up_1", "repo_up_2", "repo_up_3", "repo_up_4", "repo_up_5"];
 /// One line of the REPOS panel (work\repo-status\<name>.txt: "state|new|head|note").
@@ -497,7 +625,16 @@ fn home_line(st: &Status) -> String {
         return "Nothing installed yet. Go to BUILDS and add one with its GitHub link.".into();
     }
     if st.game {
+        if st.problem.starts_with("OUT OF MEMORY") || st.mem.nearly_full() {
+            return "Memory is almost full: save and restart the game to get your fps back.".into();
+        }
+        if !st.problem.is_empty() {
+            return problem_sentence(&st.problem);
+        }
         return "Playing now. The numbers below update every couple of seconds.".into();
+    }
+    if !st.problem.is_empty() && !st.any_game {
+        return format!("Last run: {}", problem_sentence(&st.problem));
     }
     if st.any_game {
         return "Another build's game is open. Close it to play this one.".into();
@@ -509,7 +646,7 @@ fn home_line(st: &Status) -> String {
     }
 }
 fn repo_busy(state: &str) -> bool {
-    matches!(state, "CHECKING" | "UPDATING" | "BUILDING" | "ADDING")
+    matches!(state, "CHECKING" | "UPDATING" | "BUILDING" | "ADDING" | "DELETING")
 }
 fn runs_dir(work: &FsPath, e: &Engine) -> PathBuf {
     e.runs.0.map(PathBuf::from).unwrap_or_else(|| work.to_path_buf())
@@ -560,6 +697,20 @@ struct Status {
     any_game: bool,
     /// The selected build's recent runs, newest last: average fps in the world (0: never got there), crashed.
     history: Vec<(f32, bool)>,
+    /// What went wrong in the selected build's run (live while playing, else the last one); empty: nothing.
+    problem: String,
+    /// Every build's last run problem (engine name, problem), for the BUILDS cards and MANAGE.
+    diags: Vec<(String, String)>,
+    /// RAM and page file now.
+    mem: Mem,
+    /// The last saves job (back up, restore, bring in): "state|message|time", and how old it is (s).
+    saves_msg: String,
+    saves_age: u64,
+    /// The last DELETE BUILD: "state|name|message" and its age (s).
+    delete_msg: String,
+    delete_age: u64,
+    /// Save backups per build (engine name, how many, newest as "29 Nov 19:55").
+    backups: Vec<(String, usize, String)>,
 }
 
 /// Parses a "victory_gpu::host: 8.6 fps, 116.0 ms/frame (...), 4023 draws/frame" line.
@@ -717,11 +868,30 @@ fn status_thread(work: PathBuf, engine: Arc<AtomicUsize>, out: Arc<Mutex<Status>
     let mut sys = System::new();
     // The newest finished run's summary, kept until a newer run folder or log size shows up.
     let mut summary: (PathBuf, u64, String) = (PathBuf::new(), 0, String::new());
-    let mut lasts_cache: HashMap<PathBuf, (u64, String)> = HashMap::new();
+    let mut lasts_cache: HashMap<PathBuf, (u64, String, String)> = HashMap::new();
+    let mut homed = false;
+    let summarise = |cache: &mut HashMap<PathBuf, (u64, String, String)>, run: &PathBuf| -> (String, String) {
+        let len = std::fs::metadata(run.join("stderr.log")).map(|m| m.len()).unwrap_or(0);
+        let res = std::fs::metadata(run.join("result.json")).map(|m| m.len()).unwrap_or(0);
+        let key = len.wrapping_add(res << 40);
+        if let Some(c) = cache.get(run).filter(|c| c.0 == key) {
+            return (c.1.clone(), c.2.clone());
+        }
+        let v = (run_summary(run), diagnose(run));
+        cache.insert(run.clone(), (key, v.0.clone(), v.1.clone()));
+        v
+    };
     loop {
         let mut s = Status::default();
+        // the selected build stays selected when another one is taken off the list
+        let was = engines().get(engine.load(Ordering::Relaxed)).map(|e| e.name);
         sync_engines(&work);
         let list = engines();
+        if let Some(i) = was.and_then(|n| list.iter().position(|e| e.name == n)) {
+            engine.store(i, Ordering::Relaxed);
+        } else {
+            engine.store(0, Ordering::Relaxed);
+        }
         let ei = engine.load(Ordering::Relaxed).min(list.len() - 1);
         let eng = list[ei];
         let is_vibr = eng.name == "VI-BR-PORT";
@@ -794,8 +964,14 @@ fn status_thread(work: PathBuf, engine: Arc<AtomicUsize>, out: Arc<Mutex<Status>
                 .map(|e| e.path())
         }) {
             if s.game {
-                if let Some((fps, ms, draws)) = read_tail(&run.join("stderr.log"), 262144).lines().rev().find_map(fps_line) {
+                let tail = read_tail(&run.join("stderr.log"), 262144);
+                if let Some((fps, ms, draws)) = tail.lines().rev().find_map(fps_line) {
                     (s.fps, s.ms, s.draws) = (fps, ms, draws);
+                }
+                // while it runs only what shows it is in trouble now (a crash ends the run anyway)
+                let d = diagnose_text(&tail, "");
+                if d.starts_with("OUT OF MEMORY") || d.starts_with("THE GRAPHICS CARD") {
+                    s.problem = d;
                 }
             } else {
                 let len = std::fs::metadata(run.join("stderr.log")).map(|m| m.len()).unwrap_or(0);
@@ -803,6 +979,7 @@ fn status_thread(work: PathBuf, engine: Arc<AtomicUsize>, out: Arc<Mutex<Status>
                     summary = (run.clone(), len, run_summary(&run));
                 }
                 s.last = summary.2.clone();
+                s.problem = summarise(&mut lasts_cache, &run).1;
             }
         }
         // VIctory-NVIDIA preload (launch-victorynvidia.ps1 -Warm): shown as running / done, no count.
@@ -882,14 +1059,65 @@ fn status_thread(work: PathBuf, engine: Arc<AtomicUsize>, out: Arc<Mutex<Status>
                     .map(|x| x.path())
             });
             if let Some(run) = newest_run {
-                let len = std::fs::metadata(run.join("stderr.log")).map(|m| m.len()).unwrap_or(0);
-                let hit = lasts_cache.get(&run).filter(|c| c.0 == len).map(|c| c.1.clone());
-                let sum = hit.unwrap_or_else(|| {
-                    let v = run_summary(&run);
-                    lasts_cache.insert(run.clone(), (len, v.clone()));
-                    v
-                });
+                let (sum, diag) = summarise(&mut lasts_cache, &run);
                 s.lasts.push((e.name.to_string(), sum));
+                if !diag.is_empty() {
+                    s.diags.push((e.name.to_string(), diag));
+                }
+            }
+        }
+        // Old run folders go (SETTINGS > LAUNCHER > OLD RUN LOGS), never while a game or preload runs.
+        let prefs = load_prefs();
+        if !s.any_game && !s.pre {
+            for e in &list {
+                clean_runs(&runs_dir(&work, e), e.runs.1, prefs.keep_runs as usize);
+            }
+        }
+        s.mem = mem_now();
+        // remember this folder once it has builds, so a copy of the exe run elsewhere finds them
+        if !homed {
+            if let Some(root) = work.parent().filter(|r| has_builds(r)) {
+                let _ = std::fs::create_dir_all(mk_dir());
+                let now = std::fs::read_to_string(home_file()).unwrap_or_default();
+                if now.trim() != root.to_string_lossy() {
+                    let _ = std::fs::write(home_file(), root.to_string_lossy().as_bytes());
+                }
+                homed = true;
+            }
+        }
+        // the last saves job and the last DELETE BUILD (shown in MANAGE and as a note)
+        let status_file = |name: &str| -> (String, u64) {
+            let p = work.join("repo-status").join(name);
+            let text = std::fs::read_to_string(&p).unwrap_or_default().trim_start_matches('\u{feff}').trim().to_string();
+            let age = std::fs::metadata(&p).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).map(|d| d.as_secs()).unwrap_or(u64::MAX);
+            (text, age)
+        };
+        (s.saves_msg, s.saves_age) = status_file("_saves.txt");
+        (s.delete_msg, s.delete_age) = status_file("_delete.txt");
+        let broot = work.parent().map(|p| p.join("backups")).unwrap_or_default();
+        let me = std::env::var("USERNAME").unwrap_or_default().chars().map(|c| if c.is_alphanumeric() || "_.-".contains(c) { c } else { '_' }).collect::<String>();
+        for e in &list {
+            let safe: String = e.name.chars().map(|c| if c.is_alphanumeric() || "_.-".contains(c) { c } else { '_' }).collect();
+            let mut zips: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(broot.join(&safe))
+                .map(|rd| {
+                    rd.filter_map(|x| x.ok())
+                        .filter(|x| x.file_name().to_string_lossy().starts_with(&format!("saves-{me}-")))
+                        .filter_map(|x| Some((x.metadata().and_then(|m| m.modified()).ok()?, x.file_name().to_string_lossy().into_owned())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            zips.sort();
+            if let Some((_, newest)) = zips.last() {
+                // saves-<user>-20261129-195522-why.zip -> 29 NOV 19:55
+                let stamp = newest.trim_start_matches(&format!("saves-{me}-"));
+                let nice = (stamp.len() >= 13)
+                    .then(|| {
+                        let mon = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+                        let m: usize = stamp[4..6].parse().unwrap_or(1);
+                        format!("{} {} {}:{}", stamp[6..8].trim_start_matches('0'), mon[(m.max(1) - 1).min(11)], &stamp[9..11], &stamp[11..13])
+                    })
+                    .unwrap_or_default();
+                s.backups.push((e.name.to_string(), zips.len(), nice));
             }
         }
         // The selected build's last 10 runs for the chart on HOME (the running one left out).
@@ -906,15 +1134,7 @@ fn status_thread(work: PathBuf, engine: Arc<AtomicUsize>, out: Arc<Mutex<Status>
             runs.pop();
         }
         for (_, run) in runs.iter().rev().take(10).rev() {
-            let len = std::fs::metadata(run.join("stderr.log")).map(|m| m.len()).unwrap_or(0);
-            let sum = match lasts_cache.get(run).filter(|c| c.0 == len) {
-                Some(c) => c.1.clone(),
-                None => {
-                    let v = run_summary(run);
-                    lasts_cache.insert(run.clone(), (len, v.clone()));
-                    v
-                }
-            };
+            let sum = summarise(&mut lasts_cache, run).0;
             let fps = sum.split("   /   ").find_map(|p| p.strip_prefix("AVG ").and_then(|v| v.split(' ').next()).and_then(|v| v.parse::<f32>().ok())).unwrap_or(0.0);
             s.history.push((fps, sum.contains("CRASHED")));
         }
@@ -983,6 +1203,64 @@ fn fg_max(gpu: &str) -> u32 {
         Some("40") if digits.len() == 4 => 2,
         _ => 0,
     }
+}
+/// The NVIDIA (else first) graphics card's video memory in GB, from the same registry keys (0: unknown).
+fn vram_gb() -> f32 {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_ANY};
+    let mut first = 0.0;
+    for i in 0..12 {
+        let key = format!(r"SYSTEM\CurrentControlSet\Control\Class\{{4d36e968-e325-11ce-bfc1-08002be10318}}\{i:04}");
+        let mut name = [0u16; 256];
+        let mut nlen = (name.len() * 2) as u32;
+        let ok = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, wide(&key).as_ptr(), wide("DriverDesc").as_ptr(), RRF_RT_ANY, std::ptr::null_mut(), name.as_mut_ptr() as *mut c_void, &mut nlen) } == 0;
+        if !ok {
+            continue;
+        }
+        let mut v = [0u8; 8];
+        let mut len = 8u32;
+        let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, wide(&key).as_ptr(), wide("HardwareInformation.qwMemorySize").as_ptr(), RRF_RT_ANY, std::ptr::null_mut(), v.as_mut_ptr() as *mut c_void, &mut len) };
+        let gb = if r == 0 { (if len == 4 { u32::from_le_bytes([v[0], v[1], v[2], v[3]]) as u64 } else { u64::from_le_bytes(v) }) as f32 / 1_073_741_824.0 } else { 0.0 };
+        if String::from_utf16_lossy(&name[..(nlen as usize / 2).saturating_sub(1)]).contains("NVIDIA") && gb > 0.0 {
+            return gb;
+        }
+        if first == 0.0 {
+            first = gb;
+        }
+    }
+    first
+}
+/// The main screen's size in pixels (this program is DPI aware, so these are real pixels).
+fn screen_px() -> (i32, i32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+}
+/// Settings that suit this PC, and why each was picked. The frame-rate cap is left as it is.
+fn best_settings(gpu: &str, vram: f32, screen: (i32, i32), ram: f32, cur: &GameSettings) -> (GameSettings, Vec<String>) {
+    let mut why = Vec::new();
+    let card = gpu.trim_start_matches("NVIDIA ").trim_start_matches("GeForce ").to_string();
+    let series_x = vram >= 11.5;
+    why.push(if series_x { format!("SERIES X: {card} has {vram:.0} GB of video memory") } else if vram > 0.0 { format!("SERIES S: {vram:.0} GB of video memory is best with the lighter one") } else { "SERIES S: video memory unknown, so the lighter one".into() });
+    let tall = screen.1.max(screen.0 * 9 / 16);
+    let res = if tall >= 2000 { 2 } else if tall >= 1400 { 0 } else { 1 };
+    let dlss = if series_x {
+        match res { 2 => 2, 0 => 4, _ => 3 }
+    } else if vram >= 9.5 {
+        4
+    } else {
+        2
+    };
+    let fgm = fg_max(gpu);
+    let fg = match fgm { 0 => 0, 2 => 2, _ => 3 };
+    if series_x {
+        let shown = ["2560 X 1440", "1080P SHOWN AT 1440P", "3840 X 2160"][res];
+        why.push(format!("{shown} WITH DLSS {}: your screen is {} x {}", GDLSS[dlss].1, screen.0, screen.1));
+    } else {
+        why.push(format!("DLSS {}: the picture size that suits this card", GDLSS[dlss].1));
+    }
+    why.push(match fgm { 0 => "FRAME GENERATION OFF: needs an RTX 40 or newer".into(), 2 => "FRAME GENERATION 2X: RTX 40 card".into(), _ => "FRAME GENERATION 3X: RTX 50 card".into() });
+    let workers = if ram >= 60.0 { 12 } else if ram >= 44.0 { 8 } else if ram >= 28.0 { 4 } else { 2 };
+    why.push(format!("{workers} SHADER WORKERS: {ram:.0} GB of RAM (set when it starts)"));
+    (GameSettings { series_x, dlss, res, fps: cur.fps, fg }, why)
 }
 /// %LOCALAPPDATA%\victory\victory-settings.txt, the file the in-game F1 menu writes.
 fn menu_file() -> PathBuf {
@@ -1067,6 +1345,18 @@ struct SettingsUi {
     page_anim: f32,
     /// No game folder chosen yet: the first-start screen asks for it.
     need_game: bool,
+    /// SETTINGS tab: 0 GAME, 1 LAUNCHER. BEST FOR THIS PC: what it picked and why (shown until saved or closed).
+    tab: u8,
+    best_why: Vec<String>,
+    /// MANAGE panel for one build (index into the repo rows); DELETE BUILD asks twice (armed until).
+    manage_open: bool,
+    manage_anim: f32,
+    manage_idx: usize,
+    del_armed: f32,
+    /// The launcher's folder (work, backups) and where new builds go; either inside OneDrive.
+    root: PathBuf,
+    repos: PathBuf,
+    onedrive: bool,
 }
 #[cfg(test)]
 mod tests {
@@ -1100,9 +1390,54 @@ mod tests {
         assert!(!newer_version("junk", "1.1.0"));
     }
     #[test]
+    fn run_problems_in_plain_words() {
+        let oom = "x hr=0x8007000e y\n".repeat(12);
+        assert!(diagnose_text(&oom, "").starts_with("OUT OF MEMORY"));
+        assert_eq!(diagnose_text("one hr=0x8007000e only\n", ""), "");
+        assert!(diagnose_text("host: device removed: (0x887A0006)", "").starts_with("THE GRAPHICS CARD"));
+        assert_eq!(diagnose_text("ok", "{\r\n    \"ended\":  \"x\",\r\n    \"exitCode\":  -1073741819,\r\n    \"expired\":  false\r\n}"), "THE GAME CLOSED WITH CODE 0xC0000005");
+        assert_eq!(diagnose_text("ok", "{\"exitCode\":  null, \"expired\":  false}"), "");
+        assert_eq!(diagnose_text("ok", "{\"exitCode\":  1, \"expired\":  true}"), "");
+        assert_eq!(diagnose_text("ok", "{\"exitCode\":  0, \"expired\":  false}"), "");
+    }
+    #[test]
+    fn best_settings_follow_the_hardware() {
+        let cur = GameSettings { series_x: false, dlss: 2, res: 0, fps: 1, fg: 0 };
+        // the 4080 SUPER PC: 16 GB card, 4K screen, 32 GB RAM
+        let (g, why) = best_settings("NVIDIA GeForce RTX 4080 SUPER", 16.0, (3840, 2160), 31.8, &cur);
+        assert!(g.series_x && g.res == 2 && GDLSS[g.dlss].0 == "performance" && g.fg == 2 && g.fps == 1);
+        assert!(why.iter().any(|w| w.starts_with("4 SHADER WORKERS")));
+        // this PC: 8 GB 3060 Ti, 1440p
+        let (g, _) = best_settings("NVIDIA GeForce RTX 3060 Ti", 8.0, (2560, 1440), 31.2, &cur);
+        assert!(!g.series_x && GDLSS[g.dlss].0 == "performance" && g.fg == 0);
+        let m = Mem { ram: 32.0, ram_free: 8.0, limit: 40.0, commit_free: 10.0 };
+        assert!(m.page_small() && !m.nearly_full());
+        assert!(Mem { ram: 32.0, ram_free: 0.5, limit: 68.0, commit_free: 30.0 }.nearly_full());
+        assert!(!Mem { ram: 31.2, ram_free: 10.0, limit: 68.0, commit_free: 40.0 }.page_small());
+    }
+    #[test]
+    fn old_runs_go_but_the_preload_stays() {
+        let dir = std::env::temp_dir().join(format!("mk-runs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for i in 0..6 {
+            let d = dir.join(format!("run-2026110{i}"));
+            std::fs::create_dir_all(&d).unwrap();
+            if i == 0 {
+                std::fs::write(d.join("warm-shaders.log"), "x").unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        clean_runs(&dir, "run-", 3);
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["other", "run-20261100", "run-20261103", "run-20261104", "run-20261105"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
     fn launcher_prefs_default_and_parse() {
-        assert_eq!(parse_prefs(""), LauncherPrefs { close_to_tray: true, hide_playing: true, told: false });
-        assert_eq!(parse_prefs("\u{feff}close_to_tray=0\nhide_while_playing=0\ntray_told=1\n"), LauncherPrefs { close_to_tray: false, hide_playing: false, told: true });
+        assert_eq!(parse_prefs(""), LauncherPrefs { close_to_tray: true, hide_playing: true, told: false, keep_runs: 10 });
+        assert_eq!(parse_prefs("\u{feff}close_to_tray=0\nhide_while_playing=0\ntray_told=1\nkeep_runs=0\n"), LauncherPrefs { close_to_tray: false, hide_playing: false, told: true, keep_runs: 0 });
     }
     #[test]
     fn repo_links_in_common_forms() {
@@ -1549,7 +1884,7 @@ impl Renderer {
         let iw = pw - 72.0;
         let head = self.text.shape(F::Heavy, "SETTINGS", 34.0, 2.0);
         draw_shape(pm, &head, ix, 84.0, &solid(c(255.0 * a, 255, 255, 255)), ts);
-        let sub = self.text.shape(F::Ui, "Same as the F1 menu in game. Used the next time you play.", 13.0, 0.2);
+        let sub = self.text.shape(F::Ui, if set.tab == 1 { "How the launcher behaves on this PC, and where builds go." } else { "Same as the F1 menu in game. Used the next time you play." }, 13.0, 0.2);
         draw_shape(pm, &sub, ix, 108.0, &solid(c(200.0 * a, 196, 192, 214)), ts);
         let hx = self.hover_amount("set_close", hover == Some("set_close"));
         let (cx, cy) = (x0 + pw - 50.0, 62.0);
@@ -1569,8 +1904,13 @@ impl Renderer {
                 draw_shape(pm, &r, ix + iw - r.width, y + 13.0, &solid(c(170.0 * a, 196, 192, 214)), ts);
             }
         };
-        let mut y = 128.0;
+        let mut y = 124.0;
         let step = 56.0;
+        self.seg(pm, ts, ix, y, iw, &[("set_tab_0", "GAME"), ("set_tab_1", "LAUNCHER")], set.tab as usize, true, hover, a);
+        y += 50.0;
+        if set.tab == 1 {
+            self.launcher_tab(pm, hover, set, ts, ix, iw, y, a);
+        } else {
         label(self, pm, "CONSOLE", y, if d.series_x { "More detail, needs more video memory" } else { "Lighter, best for 8 GB cards" });
         self.seg(pm, ts, ix, y + 22.0, iw, &[("g_s", "SERIES S"), ("g_x", "SERIES X")], if d.series_x { 1 } else { 0 }, true, hover, a);
         y += step;
@@ -1597,21 +1937,88 @@ impl Renderer {
         label(self, pm, "FPS CAP", y, "");
         self.seg(pm, ts, ix, y + 22.0, iw, &[("g_fps_0", "30"), ("g_fps_1", "60"), ("g_fps_2", "120"), ("g_fps_3", "NO CAP")], d.fps, true, hover, a);
         y += step;
-        // the launcher itself (this PC)
-        let l = set.l_draft;
-        line(pm, ix, y + 2.0, ix + iw, y + 2.0, 1.0, c(30.0 * a, 255, 255, 255), ts);
-        y += 8.0;
-        label(self, pm, "WHEN CLOSED", y, if l.close_to_tray { "Sits by the clock, uses almost nothing" } else { "" });
-        self.seg(pm, ts, ix, y + 22.0, iw, &[("l_close_0", "QUIT"), ("l_close_1", "HIDE IN TRAY")], l.close_to_tray as usize, true, hover, a);
-        y += step;
-        label(self, pm, "WHILE PLAYING", y, if l.hide_playing { "Comes back when the game closes" } else { "" });
-        self.seg(pm, ts, ix, y + 22.0, iw, &[("l_play_0", "STAY OPEN"), ("l_play_1", "HIDE IN TRAY")], l.hide_playing as usize, true, hover, a);
+        // BEST FOR THIS PC: picks from the card, the screen and the RAM; what it picked shows here
+        if set.best_why.is_empty() {
+            self.button_ghost(pm, ts, "set_best", ix, y + 8.0, iw, 34.0, "BEST SETTINGS FOR THIS PC", true, hover, a);
+            let n = self.text.shape(F::Ui, "Reads your card, screen and RAM. Nothing changes until you SAVE.", 11.5, 0.2);
+            draw_shape(pm, &n, ix, y + 60.0, &solid(c(150.0 * a, 196, 192, 214)), ts);
+        } else {
+            let hd = self.text.shape(F::Bold, "PICKED FOR THIS PC  /  SAVE KEEPS IT, CANCEL UNDOES IT", 9.5, 1.6);
+            draw_shape(pm, &hd, ix, y + 10.0, &solid(cg(220.0 * a, GOLD)), ts);
+            for (k, w) in set.best_why.clone().iter().take(4).enumerate() {
+                let s = self.fit(F::Ui, w, 11.5, iw - 14.0);
+                fill(pm, PathBuilder::from_circle(ix + 3.0, y + 25.5 + k as f32 * 16.0, 2.0), &solid(cg(200.0 * a, GOLD)), ts);
+                draw_shape(pm, &s, ix + 12.0, y + 30.0 + k as f32 * 16.0, &solid(c(220.0 * a, 226, 222, 240)), ts);
+            }
+        }
+        }
 
         let by = 548.0;
         let bw = (iw - 12.0) / 2.0;
         let changed = set.g_draft != set.g_saved || set.l_draft != set.l_saved;
         self.button_gold(pm, ts, "set_save", ix, by, bw, 38.0, if changed { "SAVE CHANGES" } else { "SAVE" }, true, hover, a);
         self.button_ghost(pm, ts, "set_cancel", ix + bw + 12.0, by, bw, 38.0, "CANCEL", true, hover, a);
+    }
+
+    /// Text shaped to fit `room`: long text loses its middle ("D:\Project...\Repos").
+    fn fit(&mut self, f: F, s: &str, px: f32, room: f32) -> Rc<Shape> {
+        let mut sh = self.text.shape(f, s, px, 0.1);
+        let chars: Vec<char> = s.chars().collect();
+        let mut cut = 4;
+        while sh.width > room && cut < chars.len() {
+            let keep = chars.len() - cut;
+            let (a, b) = (keep / 3, keep - keep / 3);
+            let t: String = chars[..a].iter().chain("...".chars().collect::<Vec<_>>().iter()).chain(chars[chars.len() - b..].iter()).collect();
+            sh = self.text.shape(f, &t, px, 0.1);
+            cut += 2;
+        }
+        sh
+    }
+
+    /// SETTINGS > LAUNCHER: the tray, old run logs, and where builds go.
+    #[allow(clippy::too_many_arguments)]
+    fn launcher_tab(&mut self, pm: &mut Pixmap, hover: Option<&'static str>, set: &mut SettingsUi, ts: Transform, ix: f32, iw: f32, y0: f32, a: f32) {
+        let label = |s: &mut Self, pm: &mut Pixmap, txt: &str, y: f32, right: &str| {
+            let l = s.text.shape(F::Bold, txt, 10.0, 2.4);
+            draw_shape(pm, &l, ix, y + 13.0, &solid(cg(220.0 * a, GOLD)), ts);
+            if !right.is_empty() {
+                let r = s.text.shape(F::Ui, right, 11.5, 0.6);
+                draw_shape(pm, &r, ix + iw - r.width, y + 13.0, &solid(c(170.0 * a, 196, 192, 214)), ts);
+            }
+        };
+        let step = 56.0;
+        let mut y = y0;
+        let l = set.l_draft;
+        label(self, pm, "WHEN CLOSED", y, if l.close_to_tray { "Sits by the clock, uses almost nothing" } else { "" });
+        self.seg(pm, ts, ix, y + 22.0, iw, &[("l_close_0", "QUIT"), ("l_close_1", "HIDE IN TRAY")], l.close_to_tray as usize, true, hover, a);
+        y += step;
+        label(self, pm, "WHILE PLAYING", y, if l.hide_playing { "Comes back when the game closes" } else { "" });
+        self.seg(pm, ts, ix, y + 22.0, iw, &[("l_play_0", "STAY OPEN"), ("l_play_1", "HIDE IN TRAY")], l.hide_playing as usize, true, hover, a);
+        y += step;
+        label(self, pm, "OLD RUN LOGS", y, "Each play makes a log folder of about 3 MB");
+        let keep = match l.keep_runs { 0 => 2, 1..=15 => 0, _ => 1 };
+        self.seg(pm, ts, ix, y + 22.0, iw, &[("l_keep_10", "KEEP 10"), ("l_keep_30", "KEEP 30"), ("l_keep_0", "KEEP ALL")], keep, true, hover, a);
+        y += step;
+        // where builds go, and where the launcher keeps its own things
+        let paths: [(&str, &'static str, &str, String); 2] = [
+            ("NEW BUILDS GO IN", "set_builds_folder", "CHANGE", set.repos.to_string_lossy().into_owned()),
+            ("LAUNCHER FOLDER", "set_open_root", "OPEN", set.root.to_string_lossy().into_owned()),
+        ];
+        for (lab, id, btn, path) in paths {
+            label(self, pm, lab, y, "");
+            fill(pm, rrect(ix, y + 22.0, iw - 102.0, 32.0, 3.0), &solid(c(200.0 * a, 6, 5, 14)), ts);
+            stroke(pm, rrect(ix + 0.5, y + 22.5, iw - 103.0, 31.0, 3.0), 1.0, c(40.0 * a, 255, 255, 255), ts);
+            let sh = self.fit(F::Ui, &path, 12.5, iw - 126.0);
+            draw_shape(pm, &sh, ix + 12.0, y + 43.0, &solid(c(230.0 * a, 236, 232, 246)), ts);
+            self.button_ghost(pm, ts, id, ix + iw - 92.0, y + 22.0, 92.0, 32.0, btn, true, hover, a);
+            y += step;
+        }
+        if set.onedrive {
+            for (k, w) in ["That folder is in OneDrive: builds of about 10 GB each would be uploaded.", "Pick a folder outside OneDrive with CHANGE (for example D:\\Project MK)."].iter().enumerate() {
+                let s = self.text.shape(F::Ui, w, 11.5, 0.1);
+                draw_shape(pm, &s, ix, y + 6.0 + k as f32 * 16.0, &solid(c(230.0 * a, 255, 140, 146)), ts);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1875,6 +2282,110 @@ impl Renderer {
         self.button_ghost(pm, ts, "news_cancel", ix + bw + 12.0, by, bw, 38.0, "CLOSE", true, hover, a);
     }
 
+    /// MANAGE panel for one build: why its last run went wrong, its saves, and DELETE BUILD.
+    #[allow(clippy::too_many_arguments)]
+    fn manage_drawer(&mut self, pm: &mut Pixmap, t: f32, st: &Status, hover: Option<&'static str>, set: &mut SettingsUi, ts: Transform) {
+        let target = if set.manage_open { 1.0 } else { 0.0 };
+        set.manage_anim += (target - set.manage_anim) * 0.2;
+        if !set.manage_open && set.manage_anim < 0.004 {
+            set.manage_anim = 0.0;
+            return;
+        }
+        let a = set.manage_anim;
+        fill(pm, rect_path(0.0, 0.0, W, H), &solid(c(150.0 * a, 0, 0, 0)), ts);
+        if set.manage_open {
+            self.hits.push(Hit { id: "m_dim", x: 0.0, y: 56.0, w: W, h: H - 56.0, on: true });
+        }
+        let pw = 520.0;
+        let x0 = W - pw * a;
+        fill(pm, rect_path(x0, 0.0, pw, H), &lin(x0, 0.0, x0 + pw, 0.0, &[(0.0, c(246.0, 14, 12, 28)), (1.0, c(250.0, 8, 7, 18))]), ts);
+        line(pm, x0, 0.0, x0, H, 1.2, cg(140.0 * a, GOLD), ts);
+        self.hits.push(Hit { id: "m_panel", x: x0, y: 0.0, w: pw, h: H, on: false });
+        let ix = x0 + 36.0;
+        let iw = pw - 72.0;
+        let row = st.repos.get(set.manage_idx).cloned().unwrap_or_default();
+        let head = self.text.shape(F::Heavy, "MANAGE", 34.0, 2.0);
+        draw_shape(pm, &head, ix, 84.0, &solid(c(255.0 * a, 255, 255, 255)), ts);
+        let sub = self.fit(F::Bold, &row.name, 13.0, iw - 40.0);
+        draw_shape(pm, &sub, ix, 108.0, &solid(cg(220.0 * a, GOLD)), ts);
+        let hx = self.hover_amount("m_close", hover == Some("m_close"));
+        let (cx, cy) = (x0 + pw - 50.0, 62.0);
+        if hx > 0.02 {
+            fill(pm, rrect(cx - 16.0, cy - 15.0, 32.0, 30.0, 4.0), &solid(c(40.0 * hx, 255, 255, 255)), ts);
+        }
+        line(pm, cx - 6.0, cy - 6.0, cx + 6.0, cy + 6.0, 1.6, c(230.0 * a, 255, 255, 255), ts);
+        line(pm, cx + 6.0, cy - 6.0, cx - 6.0, cy + 6.0, 1.6, c(230.0 * a, 255, 255, 255), ts);
+        self.hits.push(Hit { id: "m_close", x: cx - 16.0, y: cy - 15.0, w: 32.0, h: 30.0, on: true });
+        let busy = repo_busy(&row.state) || st.any_game;
+        let section = |s: &mut Self, pm: &mut Pixmap, txt: &str, y: f32| {
+            let l = s.text.shape(F::Bold, txt, 10.0, 2.4);
+            draw_shape(pm, &l, ix, y, &solid(cg(220.0 * a, GOLD)), ts);
+            line(pm, ix + l.width + 12.0, y - 4.0, ix + iw, y - 4.0, 1.0, c(30.0 * a, 255, 255, 255), ts);
+        };
+        let say = |s: &mut Self, pm: &mut Pixmap, txt: &str, y: f32, red: bool| {
+            let sh = s.fit(F::Ui, txt, 13.0, iw);
+            let col = if red { c(235.0 * a, 255, 140, 146) } else { c(215.0 * a, 220, 216, 236) };
+            draw_shape(pm, &sh, ix, y, &solid(col), ts);
+        };
+        // ---- last run
+        let mut y = 150.0;
+        section(self, pm, "LAST RUN", y);
+        let diag = st.diags.iter().find(|d| d.0 == row.name).map(|d| d.1.clone()).unwrap_or_default();
+        let last = st.lasts.iter().find(|(n, _)| *n == row.name).map(|(_, s)| s.clone()).unwrap_or_default();
+        if !diag.is_empty() {
+            say(self, pm, &problem_sentence(&diag), y + 26.0, true);
+        } else if last.is_empty() {
+            say(self, pm, "Not played yet.", y + 26.0, false);
+        } else {
+            say(self, pm, "Nothing wrong found in its log.", y + 26.0, false);
+        }
+        if !last.is_empty() {
+            let ls = self.fit(F::Bold, &last, 10.0, iw);
+            draw_shape(pm, &ls, ix, y + 46.0, &solid(c(150.0 * a, 196, 192, 214)), ts);
+        }
+        let bw3 = (iw - 24.0) / 3.0;
+        self.button_ghost(pm, ts, "m_log", ix, y + 60.0, bw3, 32.0, "OPEN LOG", !last.is_empty(), hover, a);
+        self.button_ghost(pm, ts, "m_runs", ix + bw3 + 12.0, y + 60.0, bw3, 32.0, "RUN FOLDER", !last.is_empty(), hover, a);
+        self.button_ghost(pm, ts, "m_folder", ix + 2.0 * (bw3 + 12.0), y + 60.0, bw3, 32.0, "BUILD FOLDER", true, hover, a);
+        // ---- saves
+        y += 126.0;
+        section(self, pm, "SAVES", y);
+        let bk = st.backups.iter().find(|b| b.0 == row.name).cloned();
+        let line1 = match &bk {
+            Some((_, n, newest)) => format!("{n} backup{}, newest {newest}. One is made before every update.", if *n == 1 { "" } else { "s" }),
+            None => "No backups yet. One is made before every update and rebuild.".to_string(),
+        };
+        say(self, pm, &line1, y + 26.0, false);
+        let f: Vec<&str> = st.saves_msg.splitn(3, '|').collect();
+        let saves_busy = f.first() == Some(&"BUSY") && st.saves_age < 300;
+        if st.saves_age < 900 && f.len() >= 2 {
+            let msg = format!("{}{}", if saves_busy { "WORKING: " } else { "LAST: " }, f[1]);
+            say(self, pm, &msg, y + 46.0, f[0] == "FAILED");
+        } else {
+            say(self, pm, "Each Windows user has their own saves.", y + 46.0, false);
+        }
+        let on = !busy && !saves_busy;
+        self.button_ghost(pm, ts, "m_backup", ix, y + 60.0, bw3, 32.0, "BACK UP NOW", !saves_busy && !repo_busy(&row.state), hover, a);
+        self.button_ghost(pm, ts, "m_restore", ix + bw3 + 12.0, y + 60.0, bw3, 32.0, "RESTORE", on && bk.is_some(), hover, a);
+        self.button_ghost(pm, ts, "m_import", ix + 2.0 * (bw3 + 12.0), y + 60.0, bw3, 32.0, "BRING IN SAVES", on, hover, a);
+        // ---- delete
+        y += 126.0;
+        section(self, pm, "DELETE", y);
+        let own = engines().iter().find(|e| e.name == row.name).is_some_and(|e| e.play.1.contains(&"-Base"));
+        say(self, pm, if own { "Deletes its folder (about 10 GB). Its saves are backed up first." } else { "Its folder is not the launcher's: it is only taken off the list." }, y + 26.0, false);
+        say(self, pm, "Backups stay in the launcher's backups folder.", y + 46.0, false);
+        let armed = set.del_armed > t;
+        let by = 548.0;
+        let bw = (iw - 12.0) / 2.0;
+        let label = if armed { "PRESS AGAIN TO DELETE" } else if own { "DELETE BUILD" } else { "REMOVE FROM LIST" };
+        if armed {
+            let pulse = 0.5 + 0.5 * (t * 6.0).sin();
+            fill(pm, rrect(ix - 3.0, by - 3.0, bw + 6.0, 44.0, 5.0), &solid(c(60.0 + 60.0 * pulse, 255, 86, 96)), ts);
+        }
+        self.button_ghost(pm, ts, "m_delete", ix, by, bw, 38.0, label, !busy, hover, a);
+        self.button_ghost(pm, ts, "m_cancel", ix + bw + 12.0, by, bw, 38.0, "CLOSE", true, hover, a);
+    }
+
     /// Sidebar icons: 0 home, 1 builds, 2 settings.
     fn nav_icon(&mut self, pm: &mut Pixmap, kind: u8, x: f32, y: f32, col: Color, spin: f32, ts: Transform) {
         match kind {
@@ -1903,7 +2414,7 @@ impl Renderer {
 
     /// BUILDS page: one card per build (pick it, update it), plus an ADD card.
     #[allow(clippy::too_many_arguments)]
-    fn builds_page(&mut self, pm: &mut Pixmap, t: f32, st: &Status, hover: Option<&'static str>, ts: Transform, a: f32, dx: f32) {
+    fn builds_page(&mut self, pm: &mut Pixmap, t: f32, st: &Status, hover: Option<&'static str>, ts: Transform, a: f32, dx: f32, od: bool) {
         const CARD: [&str; 6] = ["card_0", "card_1", "card_2", "card_3", "card_4", "card_5"];
         const UP: [&str; 6] = ["repo_up_0", "repo_up_1", "repo_up_2", "repo_up_3", "repo_up_4", "repo_up_5"];
         let x0 = 250.0 + dx;
@@ -1969,14 +2480,25 @@ impl Renderer {
                 fill(pm, rrect(x, y + 18.0, 3.0, ch - 36.0, 1.5), &solid(cg(255.0 * ka, GOLD)), ts);
             }
             self.hits.push(Hit { id: CARD[slot], x, y, w: cw, h: ch, on: !selected });
-            let name = self.text.shape(F::Heavy, &r.name, 20.0, 1.4);
-            draw_shape(pm, &name, x + 20.0, y + 34.0, &solid(c(250.0 * ka, 255, 255, 255)), ts);
+            // MANAGE (saves, logs, delete) at the top right; SELECTED next to it
+            const MNG: [&str; 6] = ["mng_0", "mng_1", "mng_2", "mng_3", "mng_4", "mng_5"];
+            self.button_ghost(pm, ts, MNG[slot], x + cw - 96.0, y + 14.0, 80.0, 24.0, "MANAGE", true, hover, ka);
+            let mut name_room = cw - 40.0 - 96.0;
             if selected {
                 let pill = self.text.shape(F::Bold, "SELECTED", 9.5, 2.0);
                 let pw = pill.width + 20.0;
-                fill(pm, rrect(x + cw - pw - 16.0, y + 16.0, pw, 20.0, 10.0), &solid(cg(255.0 * ka, GOLD)), ts);
-                draw_shape(pm, &pill, x + cw - pw - 6.0, y + 29.5, &solid(cg(255.0 * ka, INK)), ts);
+                let px = x + cw - 96.0 - pw - 10.0;
+                fill(pm, rrect(px, y + 16.0, pw, 20.0, 10.0), &solid(cg(255.0 * ka, GOLD)), ts);
+                draw_shape(pm, &pill, px + 10.0, y + 29.5, &solid(cg(255.0 * ka, INK)), ts);
+                name_room -= pw + 10.0;
             }
+            let mut npx = 20.0;
+            let mut name = self.text.shape(F::Heavy, &r.name, npx, 1.4);
+            if name.width > name_room {
+                npx = (npx * name_room / name.width).max(12.0);
+                name = self.text.shape(F::Heavy, &r.name, npx, 1.4);
+            }
+            draw_shape(pm, &name, x + 20.0, y + 34.0, &solid(c(250.0 * ka, 255, 255, 255)), ts);
             let (dot, label) = match r.state.as_str() {
                 "NEW" => (cg(255.0, GOLD), format!("{} NEW UPDATE{}", r.count, if r.count == 1 { "" } else { "S" })),
                 "OK" => (c(255.0, 70, 235, 140), "UP TO DATE".to_string()),
@@ -2016,14 +2538,16 @@ impl Renderer {
                 None if !last.is_empty() => format!("LAST RUN  {dur}  /  NOT IN WORLD"),
                 None => "NOT PLAYED YET".to_string(),
             } + if last.contains("CRASHED") { "  /  CRASHED" } else { "" };
-            let mut note = if busy || r.state == "FAILED" { r.note.clone() } else { short };
+            let diag = st.diags.iter().find(|d| d.0 == r.name).map(|d| d.1.clone());
+            let mut note = if busy || r.state == "FAILED" { r.note.clone() } else if let Some(d) = &diag { format!("LAST RUN: {}", d.split(" (").next().unwrap_or(d).split(": ").next().unwrap_or(d)) } else { short };
+            let red = r.state == "FAILED" || (!busy && diag.is_some());
             let room = if busy { cw - 40.0 } else { cw - 40.0 - 116.0 };
             let mut ns = self.text.shape(F::Ui, &note, 12.0, 0.1);
             while ns.width > room && note.chars().count() > 4 {
                 note = note.chars().take(note.chars().count() - 4).collect::<String>().trim_end_matches("...").to_string() + "...";
                 ns = self.text.shape(F::Ui, &note, 12.0, 0.1);
             }
-            let ncol = if r.state == "FAILED" { c(220.0 * ka, 255, 140, 146) } else { c(170.0 * ka, 196, 192, 214) };
+            let ncol = if red { c(220.0 * ka, 255, 140, 146) } else { c(170.0 * ka, 196, 192, 214) };
             draw_shape(pm, &ns, x + 20.0, y + ch - 22.0, &solid(ncol), ts);
             if busy {
                 let k = (t * 0.7).rem_euclid(1.0);
@@ -2039,8 +2563,11 @@ impl Renderer {
                 }
             }
         }
-        if n < 4 {
-            let hint = if st.any_game { "Close the game to update a build." } else { "Click a card to pick that build. Updates keep the old version as a backup." };
+        if od {
+            let hs = self.text.shape(F::Ui, "Builds go in a OneDrive folder, which would upload about 10 GB each. Pick another in SETTINGS > LAUNCHER.", 12.0, 0.1);
+            draw_shape(pm, &hs, x0, 586.0, &solid(c(230.0 * a, 255, 140, 146)), ts);
+        } else if n < 4 {
+            let hint = if st.any_game { "Close the game to update a build." } else { "Click a card to pick that build. Updates back up your saves and keep the old version." };
             let hs = self.text.shape(F::Ui, hint, 12.0, 0.2);
             draw_shape(pm, &hs, x0, 586.0, &solid(c(150.0 * a, 196, 192, 214)), ts);
         }
@@ -2084,8 +2611,10 @@ impl Renderer {
                 pm.fill_path(g, &sheen, FillRule::Winding, at, None);
             }
         }
-        let sub = self.text.shape(F::Ui, &home_line(st), 14.0, 0.2);
-        draw_shape(pm, &sub, x0 + 2.0, base + 30.0, &solid(c(200.0 * ta, 196, 192, 214)), ts);
+        let warn = !st.problem.is_empty() || (st.game && st.mem.nearly_full());
+        let sub = self.fit(F::Ui, &home_line(st), 14.0, 740.0);
+        let scol = if warn { c(235.0 * ta, 255, 140, 146) } else { c(200.0 * ta, 196, 192, 214) };
+        draw_shape(pm, &sub, x0 + 2.0, base + 30.0, &solid(scol), ts);
 
         // ---- stats card (live while playing, else the last run)
         let ca = a * ease((t - 1.5) / 0.6);
@@ -2236,22 +2765,36 @@ impl Renderer {
             }
         }
         self.hits.push(Hit { id: "play", x, y, w, h, on: ready });
+        // page file too small for this RAM: the game can run out of memory and go black
+        let mut ux = x0 + 350.0;
+        if st.mem.page_small() {
+            let hp = self.hover_amount("pagefile", hover == Some("pagefile"));
+            fill(pm, rrect(ux, y + 8.0, 250.0, 46.0, 6.0), &solid(c((34.0 + 30.0 * hp) * pa, 255, 86, 96)), ts);
+            stroke(pm, rrect(ux + 0.5, y + 8.5, 249.0, 45.0, 6.0), 1.0, c(170.0 * pa, 255, 110, 120), ts);
+            let l1 = self.text.shape(F::Bold, "PAGE FILE TOO SMALL", 11.5, 2.0);
+            draw_shape(pm, &l1, ux + 18.0, y + 29.0, &solid(c(255.0 * pa, 255, 160, 166)), ts);
+            let l2 = self.text.shape(F::Ui, &format!("{:.0} GB for {:.0} GB of RAM. Click to fix", st.mem.limit, st.mem.ram), 12.0, 0.1);
+            draw_shape(pm, &l2, ux + 18.0, y + 46.0, &solid(c(210.0 * pa, 230, 220, 230)), ts);
+            self.hits.push(Hit { id: "pagefile", x: ux, y: y + 8.0, w: 250.0, h: 46.0, on: true });
+            ux += 262.0;
+        }
         // update nudge next to PLAY when this build has updates waiting
         if let Some(r) = row.filter(|r| r.state == "NEW") {
-            let ux = x0 + 350.0;
+            let uw = if ux > x0 + 400.0 { 128.0 } else { 250.0 };
             let hu = self.hover_amount("nav_builds_up", hover == Some("nav_builds_up"));
-            fill(pm, rrect(ux, y + 8.0, 250.0, 46.0, 6.0), &solid(cg((30.0 + 30.0 * hu) * pa, GOLD)), ts);
-            stroke(pm, rrect(ux + 0.5, y + 8.5, 249.0, 45.0, 6.0), 1.0, cg(160.0 * pa, GOLD), ts);
-            let l1 = self.text.shape(F::Bold, &format!("{} UPDATE{} READY", r.count, if r.count == 1 { "" } else { "S" }), 11.5, 2.0);
+            fill(pm, rrect(ux, y + 8.0, uw, 46.0, 6.0), &solid(cg((30.0 + 30.0 * hu) * pa, GOLD)), ts);
+            stroke(pm, rrect(ux + 0.5, y + 8.5, uw - 1.0, 45.0, 6.0), 1.0, cg(160.0 * pa, GOLD), ts);
+            let (t1, t2) = if uw < 200.0 { (format!("{} UPDATE{}", r.count, if r.count == 1 { "" } else { "S" }), "Open BUILDS") } else { (format!("{} UPDATE{} READY", r.count, if r.count == 1 { "" } else { "S" }), "Open BUILDS to install it") };
+            let l1 = self.text.shape(F::Bold, &t1, 11.5, 2.0);
             draw_shape(pm, &l1, ux + 18.0, y + 29.0, &solid(cg(255.0 * pa, GOLD)), ts);
-            let l2 = self.text.shape(F::Ui, "Open BUILDS to install it", 12.0, 0.1);
+            let l2 = self.text.shape(F::Ui, t2, 12.0, 0.1);
             draw_shape(pm, &l2, ux + 18.0, y + 46.0, &solid(c(200.0 * pa, 220, 216, 236)), ts);
-            self.hits.push(Hit { id: "nav_builds_up", x: ux, y: y + 8.0, w: 250.0, h: 46.0, on: true });
+            self.hits.push(Hit { id: "nav_builds_up", x: ux, y: y + 8.0, w: uw, h: 46.0, on: true });
         }
 
         let ba = a * ease((t - 2.0) / 0.6);
         self.button_ghost(pm, ts, "preload", x0, 476.0, 120.0, 34.0, "PRELOAD", !busy, hover, ba);
-        self.button_ghost(pm, ts, "runs", x0 + 130.0, 476.0, 120.0, 34.0, "RUN LOGS", true, hover, ba);
+        self.button_ghost(pm, ts, "runs", x0 + 130.0, 476.0, 120.0, 34.0, "OPEN LOG", true, hover, ba);
         self.button_ghost(pm, ts, "build", x0 + 260.0, 476.0, 120.0, 34.0, "REBUILD", !busy, hover, ba);
         self.button_ghost(pm, ts, "change_build", x0 + 390.0, 476.0, 170.0, 34.0, "CHANGE BUILD", true, hover, ba);
 
@@ -2389,7 +2932,7 @@ impl Renderer {
         }
         let n1 = self.hits.len();
         if pg > 0.01 {
-            self.builds_page(pm, t, st, hover, ts, pg, 50.0 * (1.0 - pg));
+            self.builds_page(pm, t, st, hover, ts, pg, 50.0 * (1.0 - pg), set.onedrive);
             if set.page != 1 {
                 self.hits.truncate(n1);
             }
@@ -2397,6 +2940,7 @@ impl Renderer {
 
         self.drawer(pm, hover, set, ts);
         self.news_drawer(pm, st, hover, set, ts);
+        self.manage_drawer(pm, t, st, hover, set, ts);
         self.add_drawer(pm, t, st, hover, set, ts);
         if set.need_game {
             self.game_gate(pm, t, hover, ts);
@@ -2406,11 +2950,11 @@ impl Renderer {
         let age = t - self.toast_t;
         if age < 3.0 && !self.toast.is_empty() {
             let k = if age < 0.25 { age / 0.25 } else if age > 2.4 { (3.0 - age) / 0.6 } else { 1.0 };
-            let tw = 320.0;
-            let (tx, ty) = ((W - tw) / 2.0, 66.0 - 10.0 * (1.0 - k));
-            fill(pm, rrect(tx, ty, tw, 36.0, 3.0), &solid(cg(240.0 * k, GOLD)), ts);
             let msg = self.toast.clone();
             let sh = self.text.shape(F::Bold, &msg, 13.0, 1.6);
+            let tw = (sh.width + 48.0).clamp(320.0, W - 120.0);
+            let (tx, ty) = ((W - tw) / 2.0, 66.0 - 10.0 * (1.0 - k));
+            fill(pm, rrect(tx, ty, tw, 36.0, 3.0), &solid(cg(240.0 * k, GOLD)), ts);
             draw_shape(pm, &sh, tx + (tw - sh.width) / 2.0, ty + 23.0, &solid(cg(255.0 * k, INK)), ts);
         }
     }
@@ -2498,19 +3042,21 @@ fn round_corners(window: &Window) {
         }
     }
 }
-fn find_root() -> PathBuf {
+/// The launcher's folder (work, Repos, backups): the one the exe is in (or above it, with a work
+/// folder), unless that has no builds and the folder last used with builds still has them: a copy of
+/// the exe run from Downloads or the Desktop then still finds them. Second: whether it moved like that.
+fn find_root() -> (PathBuf, bool) {
+    let mut here = PathBuf::from(".");
     if let Ok(exe) = std::env::current_exe() {
-        for dir in exe.ancestors() {
-            if dir.join("work").join("mk-repos.ps1").exists() {
-                return dir.to_path_buf();
-            }
-        }
-        // no work folder found: the exe's own folder
-        if let Some(dir) = exe.parent() {
-            return dir.to_path_buf();
+        here = exe.ancestors().find(|d| d.join("work").join("mk-repos.ps1").exists()).or_else(|| exe.parent()).map(|d| d.to_path_buf()).unwrap_or(here);
+    }
+    if !has_builds(&here) {
+        let home = std::fs::read_to_string(home_file()).ok().map(|s| PathBuf::from(s.trim().trim_start_matches('\u{feff}').trim()));
+        if let Some(home) = home.filter(|h| !h.as_os_str().is_empty() && *h != here && has_builds(h)) {
+            return (home, true);
         }
     }
-    PathBuf::from(".")
+    (here, false)
 }
 /// Runs a work\ script. `hidden`: no console window at all (PLAY: the game's own
 /// window is what the player sees). Otherwise a console that closes when the script
@@ -2621,10 +3167,12 @@ struct LauncherPrefs {
     hide_playing: bool,
     /// The "still running in the tray" note has been shown once.
     told: bool,
+    /// Run folders kept per build (older ones are deleted); 0 keeps them all.
+    keep_runs: u32,
 }
 impl Default for LauncherPrefs {
     fn default() -> Self {
-        LauncherPrefs { close_to_tray: true, hide_playing: true, told: false }
+        LauncherPrefs { close_to_tray: true, hide_playing: true, told: false, keep_runs: 10 }
     }
 }
 fn prefs_file() -> PathBuf {
@@ -2639,6 +3187,7 @@ fn parse_prefs(text: &str) -> LauncherPrefs {
             "close_to_tray" => p.close_to_tray = on,
             "hide_while_playing" => p.hide_playing = on,
             "tray_told" => p.told = on,
+            "keep_runs" => p.keep_runs = v.trim().parse().unwrap_or(10),
             _ => {}
         }
     }
@@ -2653,7 +3202,7 @@ fn save_prefs(p: &LauncherPrefs) -> std::io::Result<()> {
         std::fs::create_dir_all(d)?;
     }
     let b = |v: bool| if v { 1 } else { 0 };
-    std::fs::write(&path, format!("close_to_tray={}\nhide_while_playing={}\ntray_told={}\n", b(p.close_to_tray), b(p.hide_playing), b(p.told)))
+    std::fs::write(&path, format!("close_to_tray={}\nhide_while_playing={}\ntray_told={}\nkeep_runs={}\n", b(p.close_to_tray), b(p.hide_playing), b(p.told), p.keep_runs))
 }
 
 // ---------------------------------------------------------------- tray (hidden icons)
@@ -2841,6 +3390,12 @@ struct App {
     hidden: bool,
     pending_hide: Option<bool>,
     game_wait: Option<(Instant, bool)>,
+    /// BUILDS FOLDER picker while open; the memory warning was given for this game; the last
+    /// DELETE BUILD result shown; a note for the first frame (builds found in another folder).
+    builds_pick: Option<std::process::Child>,
+    mem_told: bool,
+    last_delete: String,
+    start_note: Option<String>,
 }
 
 impl App {
@@ -2932,11 +3487,30 @@ impl App {
             "play" => {
                 // The selected build, no time limit, in its own window. The launcher stays open
                 // so the live figures can be watched.
+                // First PLAY on this PC (no game settings saved yet): settings picked for this PC.
+                let mut picked = false;
+                if !st.any_game && !menu_file().exists() {
+                    let (g, _) = best_settings(&self.settings.gpu, vram_gb(), screen_px(), mem_now().ram, &self.settings.g_saved);
+                    if save_game_settings(&g).is_ok() {
+                        self.settings.g_saved = g.clone();
+                        self.settings.g_draft = g;
+                        picked = true;
+                    }
+                }
+                // A build never preloaded preloads its shaders first (the launch script does it, then plays).
+                let script = if FsPath::new(eng.play.0).is_absolute() { PathBuf::from(eng.play.0) } else { work.join(eng.play.0) };
+                let first = eng.name != VIBR.name && st.pre_note == "NOT RUN" && std::fs::read_to_string(&script).is_ok_and(|s| s.contains("PreloadFirst"));
+                let mut args = with_cache(eng.play.1);
+                if first {
+                    args.push("-PreloadFirst");
+                }
                 if st.any_game {
                     r.toast("A GAME IS ALREADY RUNNING", t);
-                } else if run_script(&work, eng.play.0, &with_cache(eng.play.1), true).is_some() {
-                    r.toast(&format!("STARTING {}", eng.name), t);
-                    self.override_game = true;
+                } else if run_script(&work, eng.play.0, &args, true).is_some() {
+                    let what = if first { "FIRST PLAY: PRELOADING SHADERS, THEN THE GAME STARTS".to_string() } else { format!("STARTING {}", eng.name) };
+                    r.toast(&if picked { format!("SET UP FOR THIS PC.  {what}") } else { what }, t);
+                    self.override_game = !first;
+                    self.override_pre = first;
                     self.override_until = t + 5.0;
                     if self.settings.l_saved.hide_playing && self.tray.is_some() {
                         self.pending_hide = Some(true);
@@ -3070,14 +3644,109 @@ impl App {
                     r.toast("COULD NOT START THE UPDATE", t);
                 }
             }
+            _ if id.starts_with("mng_") => {
+                self.settings.manage_idx = id[4..].parse().unwrap_or(0);
+                self.settings.manage_open = true;
+                self.settings.del_armed = 0.0;
+            }
+            "m_close" | "m_cancel" | "m_dim" => self.settings.manage_open = false,
+            "m_log" | "m_runs" | "m_folder" | "runs" => {
+                // the build's newest run log (Notepad), its run folder, or its own folder
+                let name = if id == "runs" { eng.name.to_string() } else { st.repos.get(self.settings.manage_idx).map(|x| x.name.clone()).unwrap_or_default() };
+                let Some(e) = elist.iter().find(|e| e.name == name) else { return };
+                let run = newest(&runs_dir(&work, e), e.runs.1, true);
+                let log = run.as_ref().map(|d| d.join("stderr.log")).filter(|p| p.exists());
+                match (id, run, log) {
+                    ("m_folder", _, _) => {
+                        let dir = e.runs.0.map(|p| PathBuf::from(p).parent().map(|x| x.to_path_buf()).unwrap_or_default()).unwrap_or_else(|| work.join("VI-BR-PORT"));
+                        let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+                    }
+                    ("m_runs", Some(d), _) => {
+                        let _ = std::process::Command::new("explorer.exe").arg(d).spawn();
+                    }
+                    (_, _, Some(l)) => {
+                        let _ = std::process::Command::new("notepad.exe").arg(l).spawn();
+                    }
+                    (_, Some(d), None) => {
+                        let _ = std::process::Command::new("explorer.exe").arg(d).spawn();
+                    }
+                    _ => r.toast("NO RUNS YET", t),
+                }
+            }
+            "m_backup" | "m_restore" | "m_import" => {
+                let name = st.repos.get(self.settings.manage_idx).map(|x| x.name.clone()).unwrap_or_default();
+                let job = match id { "m_backup" => "backup", "m_restore" => "restore", _ => "import" };
+                let _ = std::fs::write(work.join("repo-status").join("_saves.txt"), "BUSY|starting|");
+                self.status.lock().unwrap().saves_msg = "BUSY|starting|".into();
+                self.status.lock().unwrap().saves_age = 0;
+                if run_script(&work, "mk-repos.ps1", &["-Saves", leak(name), "-Do", job], true).is_some() {
+                    r.toast(match job { "backup" => "BACKING UP SAVES", "restore" => "PICK THE BACKUP TO PUT BACK", _ => "PICK WHERE THE SAVES COME FROM" }, t);
+                } else {
+                    r.toast("SCRIPT NOT FOUND", t);
+                }
+            }
+            "m_delete" => {
+                let Some(row) = st.repos.get(self.settings.manage_idx).cloned() else { return };
+                if self.settings.del_armed <= t {
+                    self.settings.del_armed = t + 4.0;
+                    r.toast("PRESS AGAIN TO CONFIRM", t);
+                } else {
+                    self.settings.del_armed = 0.0;
+                    self.settings.manage_open = false;
+                    let _ = std::fs::write(work.join("repo-status").join(format!("{}.txt", row.name)), format!("DELETING|0|{}|starting|", row.head));
+                    if let Some(x) = self.status.lock().unwrap().repos.get_mut(self.settings.manage_idx) {
+                        x.state = "DELETING".into();
+                        x.note = "backing up its saves, then deleting".into();
+                        x.pid = None;
+                        x.age = 0;
+                    }
+                    run_script(&work, "mk-repos.ps1", &["-Delete", leak(row.name.clone())], true);
+                    r.toast(&format!("DELETING {}", row.name), t);
+                }
+            }
+            "pagefile" => {
+                // the steps, next to Windows' own Virtual memory window
+                let m = st.mem;
+                let ram_mb = ((m.ram.round() as u32).max(8) * 1024).min(65536);
+                let max_mb = (ram_mb * 3 / 2).min(98304);
+                let text = format!(
+                    "Your page file is small for this PC: {:.0} GB of room (RAM plus page file) for {:.0} GB of RAM.\nThe game can run out of memory and go black (0x8007000E).\n\nTo fix it, in the Performance Options window that opens:\n\n1. Open the Advanced tab, then press Change... under Virtual memory.\n2. Untick \"Automatically manage paging file size for all drives\".\n3. Pick a fast drive with at least {} GB free and choose Custom size.\n4. Initial size: {}   Maximum size: {}   (MB), then press Set and OK.\n5. Restart the PC.",
+                    m.limit, m.ram, max_mb / 1024 + 4, ram_mb, max_mb
+                );
+                std::thread::spawn(move || {
+                    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST};
+                    let _ = std::process::Command::new("SystemPropertiesPerformance.exe").spawn();
+                    unsafe { MessageBoxW(std::ptr::null_mut(), wide(&text).as_ptr(), wide("Project MK: page file").as_ptr(), MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND) };
+                });
+            }
+            "set_tab_0" | "set_tab_1" => self.settings.tab = (id == "set_tab_1") as u8,
+            "l_keep_10" | "l_keep_30" | "l_keep_0" => self.settings.l_draft.keep_runs = id[7..].parse().unwrap_or(10),
+            "set_best" => {
+                let (g, why) = best_settings(&self.settings.gpu, vram_gb(), screen_px(), mem_now().ram, &self.settings.g_draft);
+                self.settings.g_draft = g;
+                self.settings.best_why = why;
+            }
+            "set_builds_folder" => {
+                if self.builds_pick.is_none() {
+                    self.builds_pick = run_script(&work, "mk-repos.ps1", &["-PickBuildsFolder"], true);
+                }
+            }
+            "set_open_root" => {
+                let _ = std::process::Command::new("explorer.exe").arg(&self.settings.root).spawn();
+            }
             "settings" => {
                 self.settings.g_saved = load_game_settings();
                 self.settings.g_draft = self.settings.g_saved.clone();
                 self.settings.l_saved = load_prefs();
                 self.settings.l_draft = self.settings.l_saved;
+                self.settings.best_why.clear();
+                self.settings.repos = repos_root(&self.settings.root);
                 self.settings.open = true;
             }
-            "set_close" | "set_cancel" | "set_dim" => self.settings.open = false,
+            "set_close" | "set_cancel" | "set_dim" => {
+                self.settings.open = false;
+                self.settings.best_why.clear();
+            }
             "l_close_0" | "l_close_1" => self.settings.l_draft.close_to_tray = id == "l_close_1",
             "l_play_0" | "l_play_1" => self.settings.l_draft.hide_playing = id == "l_play_1",
             "set_save" => match save_game_settings(&self.settings.g_draft).and_then(|_| save_prefs(&LauncherPrefs { told: load_prefs().told, ..self.settings.l_draft })) {
@@ -3085,6 +3754,7 @@ impl App {
                     self.settings.g_saved = self.settings.g_draft.clone();
                     self.settings.l_saved = self.settings.l_draft;
                     self.settings.open = false;
+                    self.settings.best_why.clear();
                     r.toast("SETTINGS SAVED", t);
                 }
                 Err(_) => r.toast("COULD NOT SAVE SETTINGS", t),
@@ -3119,12 +3789,6 @@ impl App {
             _ if id.starts_with("g_fg_") => self.settings.g_draft.fg = id[5..].parse::<u32>().unwrap_or(0).min(self.settings.fg_max),
             _ if id.starts_with("g_res_") => self.settings.g_draft.res = id[6..].parse().unwrap_or(0),
             _ if id.starts_with("g_fps_") => self.settings.g_draft.fps = id[6..].parse().unwrap_or(3),
-            "runs" => match newest(&runs_dir(&work, eng), eng.runs.1, true) {
-                Some(d) => {
-                    let _ = std::process::Command::new("explorer.exe").arg(d).spawn();
-                }
-                None => r.toast("NO RUNS YET", t),
-            },
             _ => {}
         }
         if let Some(next) = follow {
@@ -3139,6 +3803,14 @@ impl App {
         let (Some(window), Some(surface), Some(r)) = (self.window.clone(), self.surface.as_mut(), self.r.as_mut()) else { return };
         let t = self.start.elapsed().as_secs_f32();
         let mut st = self.status.lock().unwrap().clone();
+        if self.snapshot.is_some() && std::env::args().any(|a| a == "--demo-warn") {
+            // screenshots only: how the warnings look
+            st.mem = Mem { ram: 31.8, ram_free: 6.0, limit: 40.0, commit_free: 12.0 };
+            st.problem = "OUT OF MEMORY (0x8007000E): THE PAGE FILE IS TOO SMALL".into();
+            if let Some(n) = st.repos.first().map(|r| r.name.clone()) {
+                st.diags.push((n, st.problem.clone()));
+            }
+        }
         let ei = self.engine.load(Ordering::Relaxed).min(engines().len() - 1);
         if st.engine != ei {
             // The status thread has not looked at the newly selected engine yet.
@@ -3165,6 +3837,29 @@ impl App {
                     r.toast("GAME FOLDER SAVED", t);
                 }
             }
+        }
+        // BUILDS FOLDER picker: when it closes, show what was chosen.
+        if let Some(child) = self.builds_pick.as_mut() {
+            if let Ok(Some(code)) = child.try_wait() {
+                self.builds_pick = None;
+                self.settings.repos = repos_root(&self.settings.root);
+                self.settings.onedrive = in_onedrive(&self.settings.repos);
+                if code.success() {
+                    r.toast("NEW BUILDS WILL GO IN THE NEW FOLDER", t);
+                }
+            }
+        }
+        // the end of a DELETE BUILD, once
+        if st.delete_age < 30 && !st.delete_msg.is_empty() && st.delete_msg != self.last_delete {
+            if !self.last_delete.is_empty() || st.delete_age < 10 {
+                let f: Vec<&str> = st.delete_msg.splitn(3, '|').collect();
+                let name = f.get(1).copied().unwrap_or("");
+                r.toast(&if f[0] == "OK" { if st.delete_msg.contains("taken off the list (") { format!("{name} TAKEN OFF THE LIST") } else { format!("{name} DELETED, SAVES BACKED UP") } } else { "SOME FILES COULD NOT BE DELETED".to_string() }, t);
+            }
+            self.last_delete = st.delete_msg.clone();
+        }
+        if let Some(note) = self.start_note.take() {
+            r.toast(&note, t);
         }
         // Controller: the focused control looks hovered, and the ring follows it.
         r.focus = if self.pad_mode { self.focus } else { None };
@@ -3221,15 +3916,15 @@ impl App {
     /// (an open panel or the first-start box hides what is under it).
     fn nav_targets(&self) -> Vec<(&'static str, f32, f32, f32, f32)> {
         let Some(r) = self.r.as_ref() else { return Vec::new() };
-        let start = r.hits.iter().rposition(|h| matches!(h.id, "set_dim" | "news_dim" | "add_dim" | "gate_dim")).map(|i| i + 1).unwrap_or(0);
+        let start = r.hits.iter().rposition(|h| matches!(h.id, "set_dim" | "news_dim" | "add_dim" | "gate_dim" | "m_dim")).map(|i| i + 1).unwrap_or(0);
         r.hits[start..]
             .iter()
-            .filter(|h| h.on && !matches!(h.id, "min" | "close" | "set_panel" | "news_panel" | "add_panel" | "set_dim" | "news_dim" | "add_dim"))
+            .filter(|h| h.on && !matches!(h.id, "min" | "close" | "set_panel" | "news_panel" | "add_panel" | "set_dim" | "news_dim" | "add_dim" | "m_panel" | "m_dim"))
             .map(|h| (h.id, h.x, h.y, h.w, h.h))
             .collect()
     }
     fn default_focus(targets: &[(&'static str, f32, f32, f32, f32)]) -> Option<&'static str> {
-        ["game_pick", "add_paste", "play", "card_0", "repo_add", "g_s", "news_update", "news_cancel"]
+        ["game_pick", "add_paste", "play", "card_0", "repo_add", "set_tab_0", "m_backup", "news_update", "news_cancel"]
             .iter()
             .find_map(|p| targets.iter().find(|h| h.0 == *p).map(|h| h.0))
             .or_else(|| targets.first().map(|h| h.0))
@@ -3333,6 +4028,8 @@ impl App {
             // B: back out of whatever is open
             if self.settings.add_open {
                 self.settings.add_open = false;
+            } else if self.settings.manage_open {
+                self.settings.manage_open = false;
             } else if self.settings.news_open {
                 self.settings.news_open = false;
             } else if self.settings.open {
@@ -3465,6 +4162,7 @@ impl ApplicationHandler for App {
                     return;
                 }
                 if event.logical_key == Key::Named(NamedKey::Escape) {
+                    self.settings.manage_open = false;
                     self.settings.open = false;
                     self.settings.news_open = false;
                     self.settings.need_game = false;
@@ -3506,6 +4204,16 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         self.tray_events(el);
+        // Memory almost full while playing (the game's memory grows): a note by the clock, once a game.
+        let (game, pre, full) = self.status.lock().map(|s| (s.any_game, s.pre, s.any_game && (s.mem.nearly_full() || s.problem.starts_with("OUT OF MEMORY")))).unwrap_or((false, false, false));
+        if full && !self.mem_told {
+            self.mem_told = true;
+            if let Some(tr) = &self.tray {
+                tr.note("Memory is almost full", "Save and restart the game to get your fps back. A bigger page file helps (see HOME in the launcher).");
+            }
+        } else if !game {
+            self.mem_told = false;
+        }
         if let Some(for_game) = self.pending_hide.take() {
             self.hide(for_game);
         }
@@ -3513,9 +4221,11 @@ impl ApplicationHandler for App {
             // In the tray: nothing to draw. Hidden for a game, look every 2 s whether it closed
             // (or never started); otherwise sleep until the tray icon is clicked.
             if let Some((since, seen)) = self.game_wait {
-                let game = self.status.lock().map(|s| s.any_game).unwrap_or(false);
                 if game {
                     self.game_wait = Some((since, true));
+                } else if pre && !seen {
+                    // shaders preloading before the first play: keep waiting for the game
+                    self.game_wait = Some((Instant::now(), false));
                 } else if seen || since.elapsed() > Duration::from_secs(90) {
                     self.show();
                 }
@@ -3547,6 +4257,8 @@ impl ApplicationHandler for App {
                 || self.r.as_ref().is_some_and(|r| r.close_at > 0.0 || t - r.toast_t < 3.0)
                 || (set.anim - if set.open { 1.0 } else { 0.0 }).abs() > 0.004
                 || (set.news_anim - if set.news_open { 1.0 } else { 0.0 }).abs() > 0.004
+                || (set.manage_anim - if set.manage_open { 1.0 } else { 0.0 }).abs() > 0.004
+                || set.del_armed > t
                 || set.add_open
                 || (set.page_anim - set.page as f32).abs() > 0.004;
             let recent = now.duration_since(self.last_input) < Duration::from_secs(3);
@@ -3570,7 +4282,7 @@ impl ApplicationHandler for App {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let root = find_root();
+    let (root, moved) = find_root();
     if let Some(i) = args.iter().position(|a| a == "--write-icon") {
         let path = args.get(i + 1).map(PathBuf::from).unwrap_or_else(|| root.join("project-mk.ico"));
         let mut text = Text::load();
@@ -3612,6 +4324,15 @@ fn main() {
         need_game: !game_folder_ok() || args.iter().any(|a| a == "--first-run"),
         tools_missing: missing_tools(&work),
         tools_busy: false,
+        tab: if args.iter().any(|a| a == "--launcher-tab") { 1 } else { 0 },
+        best_why: if snapshot.is_some() && args.iter().any(|a| a == "--best") { best_settings(&gpu_name(), vram_gb(), screen_px(), mem_now().ram, &load_game_settings()).1 } else { Vec::new() },
+        manage_open: args.iter().any(|a| a == "--manage"),
+        manage_anim: 0.0,
+        manage_idx: 0,
+        del_armed: 0.0,
+        repos: repos_root(&root),
+        onedrive: in_onedrive(&repos_root(&root)),
+        root: root.clone(),
     };
     // Look for updates once at every start (fetch only; nothing is changed until UPDATE is pressed).
     if snapshot.is_none() {
@@ -3654,6 +4375,10 @@ fn main() {
         hidden: false,
         pending_hide: None,
         game_wait: None,
+        builds_pick: None,
+        mem_told: false,
+        last_delete: String::new(),
+        start_note: moved.then(|| "USING YOUR BUILDS FROM THE LAST FOLDER THE LAUNCHER RAN IN".to_string()),
     };
     let _ = el.run_app(&mut app);
 }

@@ -171,6 +171,7 @@ try {
     $p = Start-Process -FilePath $victory -WorkingDirectory (Join-Path $work 'VI-BR-PORT') `
         -ArgumentList @('run', ('"' + $game + '"'), '--console', 'series-s', '--execute') `
         -RedirectStandardOutput (Join-Path $run 'stdout.log') -RedirectStandardError (Join-Path $run 'stderr.log') -PassThru
+    $null = $p.Handle   # kept open so the exit code can be read when it ends (else it reads empty)
     "Started pid $($p.Id) at $(Get-Date -Format T); limit $Seconds s. Pressing Enter every $PressEvery s for $PressForSeconds s."
     $start = Get-Date
     while (-not $p.HasExited -and ((Get-Date) - $start).TotalSeconds -lt $limit) {
