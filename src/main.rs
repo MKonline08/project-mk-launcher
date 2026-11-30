@@ -11,7 +11,7 @@
 use ab_glyph::{Font, FontVec, OutlineCurve, VariableFont};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::num::NonZeroU32;
 use std::path::{Path as FsPath, PathBuf};
 use std::rc::Rc;
@@ -725,6 +725,8 @@ struct Status {
     /// GET DLSS FILES job: "BUSY|..." / "OK|..." / "FAILED|...", and how old it is (s).
     dlss_job: String,
     dlss_age: u64,
+    /// The running game's live figures (overlay, perf.csv).
+    perf: Perf,
 }
 
 /// What a build can do (work\repo-status\<name>.caps.txt, from its own victory.exe and source) and
@@ -740,11 +742,16 @@ struct BuildCaps {
     pre: &'static str,
     /// the preload's last line ("1431 of 1431 ..."), when it ran
     summary: String,
+    /// its victory.exe's write time (changes with every update or rebuild), and NOT NOW was pressed for it
+    exe: String,
+    later: bool,
 }
 fn read_caps(work: &FsPath, e: &Engine, driver: &str) -> BuildCaps {
     let text = std::fs::read_to_string(work.join("repo-status").join(format!("{}.caps.txt", e.name))).unwrap_or_default();
     let get = |k: &str| text.lines().find_map(|l| l.trim_start_matches('\u{feff}').strip_prefix(&format!("{k}="))).unwrap_or("").trim().to_string();
-    let mut c = BuildCaps { preload: get("preload"), dlss: get("dlss") == "1", dlss_files: !get("dlssdir").is_empty(), pre: "no", summary: String::new() };
+    let exe = get("exe");
+    let later = std::fs::read_to_string(mk_dir().join("preload-later.txt")).unwrap_or_default().lines().any(|l| l.trim() == format!("{}|{exe}", e.name));
+    let mut c = BuildCaps { preload: get("preload"), dlss: get("dlss") == "1", dlss_files: !get("dlssdir").is_empty(), pre: "no", summary: String::new(), exe, later };
     if c.preload.is_empty() {
         c.preload = "unknown".into();
     }
@@ -799,21 +806,273 @@ fn last_save_ago(work: &FsPath, e: &Engine) -> String {
         None => String::new(),
     }
 }
+/// What changed in each version (shown in PATCH NOTES). Releases on GitHub add theirs at every update
+/// check (work\repo-status\_launcher-notes.txt); this list covers this version even offline.
+const PATCH_NOTES: &str = "## 1.6.0
+- PERFORMANCE OVERLAY for every build (SETTINGS > OVERLAY: FPS or DETAILED). Shows fps, including frame generation, plus frame time, CPU vs GPU time, game RAM, paging, video memory, pipelines being made, and warnings. Ctrl+Shift+F10 hides or shows it in game.
+- Every run writes perf.csv in its run folder, one row every 1.5 s, so builds and settings can be compared.
+- CLOSE GAME takes one press. It closes the game the way its own X does, so it can finish a save, and forces it if it hangs.
+- A game whose X (or Alt+F4) gets stuck while closing is ended for you after 10 seconds.
+- SETTINGS > DISPLAY: WINDOW or FULL SCREEN, using each build's own full-screen switch.
+- Preloading is suggested quietly: a tip next to PLAY and a line on the build's card, no pop-ups. NOT NOW hides the tip until the build changes.
+- A build you just added is picked for you when it's ready.
+- PATCH NOTES in the sidebar (this page).
+- The launcher looks for a new version every 15 minutes, not only at start.
+- Uses less CPU while it sits in the background.
+## 1.5.0
+- Works with any build: what each one can preload with, and whether it has DLSS, is read from the build itself.
+- Preload status on every build card, with a click to preload.
+- NVIDIA's DLSS files are fetched once and shared by every build, signed by NVIDIA only. GET DLSS shows when they're missing.
+- CLOSE GAME on HOME, the build card and the tray menu, and Ctrl+Shift+F12.
+## 1.4.2
+- A real installer: Project-MK-Setup.exe (pick a folder, Install, Finish).
+## 1.4.0
+- Installs like a normal app: Start menu and desktop shortcuts, and an Apps-list entry with Uninstall.
+## 1.3.0
+- MANAGE for each build: what went wrong last run, save backups, restore, bring in saves, delete.
+- Page file and memory warnings, BEST SETTINGS FOR THIS PC, and fewer shader workers on 32 GB PCs.
+## 1.1.0
+- The launcher updates itself from GitHub.
+";
+/// PATCH NOTES lines: (0 version, 1 point, 2 text). GitHub's release notes first, this version's own
+/// added when GitHub does not have it yet; newest first.
+fn patch_notes(work: &FsPath) -> Vec<(u8, String)> {
+    fn sections(text: &str) -> Vec<(String, Vec<(u8, String)>)> {
+        let mut out: Vec<(String, Vec<(u8, String)>)> = Vec::new();
+        for l in text.lines() {
+            let l = l.trim_start_matches('\u{feff}').trim();
+            if let Some(v) = l.strip_prefix("## ") {
+                out.push((v.trim().trim_start_matches(['v', 'V']).to_string(), Vec::new()));
+            } else if let Some(sec) = out.last_mut() {
+                let plain = l.replace("**", "").replace('`', "");
+                if let Some(p) = plain.strip_prefix("- ").or_else(|| plain.strip_prefix("* ")) {
+                    sec.1.push((1, p.to_string()));
+                } else if !plain.is_empty() {
+                    sec.1.push((2, plain));
+                }
+            }
+        }
+        out
+    }
+    let fetched = sections(&std::fs::read_to_string(work.join("repo-status").join("_launcher-notes.txt")).unwrap_or_default());
+    let mut all = fetched.clone();
+    for s in sections(PATCH_NOTES) {
+        if !all.iter().any(|f| f.0 == s.0) {
+            all.push(s);
+        }
+    }
+    all.sort_by(|a, b| {
+        let n = |v: &str| v.split('.').map(|p| p.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
+        n(&b.0).cmp(&n(&a.0))
+    });
+    let mut out = Vec::new();
+    for (v, lines) in all {
+        out.push((0, format!("{v}{}", if v == VERSION { "  (YOURS)" } else { "" })));
+        out.extend(lines);
+    }
+    out
+}
 /// For the tray (it has no Status): whether a game runs, and its last save.
 static GAME_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAST_SAVE: Mutex<String> = Mutex::new(String::new());
-/// CLOSE GAME: ask the game window to close (it can finish a save), force it after 8 s if it does not,
-/// then end what its launch script left running so nothing keeps the build folder locked. A mark file
-/// first, so the run is written down as closed by the player and not as a crash. Runs in the background.
-fn close_game() {
+/// The running game's main window (0: none), for CLOSE GAME and the overlay.
+static GAME_HWND: AtomicUsize = AtomicUsize::new(0);
+/// The overlay hotkey (Ctrl+Shift+F10) flips this: shown or hidden without opening the launcher.
+static OVERLAY_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Live figures of the running game, for the overlay and perf.csv.
+#[derive(Clone, Default, Debug)]
+struct Perf {
+    pid: u32,
+    /// from the log's newest "N fps, M ms/frame (P preparing ...; G on the GPU; ...)" line
+    fps: f32,
+    ms: f32,
+    prep: f32,
+    gpu: f32,
+    being_made: u32,
+    /// frame generation: frames shown per frame drawn (0: off), DLSS mode and console, from the run's settings
+    fg_x: u32,
+    dlss: String,
+    console: String,
+    /// game RAM (in RAM, GB), hard page reads per second, video memory in use and shared (GB)
+    ram: f32,
+    page_reads: f32,
+    vram: f32,
+    vram_shared: f32,
+    /// the PC's CPU use and the graphics card's 3D use (%)
+    cpu: f32,
+    gpu_use: f32,
+}
+/// The game's biggest visible top-level window (not one it owns, like a black backdrop) and its title.
+fn game_window(pid: u32) -> Option<(usize, String)> {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, GW_OWNER};
+    struct Find {
+        pid: u32,
+        best: Option<(usize, i64)>,
+    }
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        let f = &mut *(l as *mut Find);
+        let mut p = 0u32;
+        GetWindowThreadProcessId(h, &mut p);
+        if p == f.pid && IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() {
+            let mut r: RECT = std::mem::zeroed();
+            GetWindowRect(h, &mut r);
+            let area = (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
+            if f.best.is_none_or(|b| area > b.1) {
+                f.best = Some((h as usize, area));
+            }
+        }
+        1
+    }
+    let mut f = Find { pid, best: None };
+    unsafe { EnumWindows(Some(each), &mut f as *mut Find as LPARAM) };
+    let h = f.best?.0;
+    Some((h, window_title(h)))
+}
+fn window_title(h: usize) -> String {
+    let mut buf = [0u16; 512];
+    let n = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowTextW(h as _, buf.as_mut_ptr(), 512) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+/// From a game window's title ("... 16 fps (frame gen 33 fps) 60.7 ms/frame ..."): fps, frame-gen fps, ms.
+fn title_fps(t: &str) -> (Option<f32>, Option<f32>, Option<f32>) {
+    let w: Vec<&str> = t.split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ',').filter(|s| !s.is_empty()).collect();
+    let (mut fps, mut fg, mut ms) = (None, None, None);
+    for i in 1..w.len() {
+        let n = w[i - 1].parse::<f32>().ok();
+        if w[i] == "fps" && n.is_some() {
+            if i >= 3 && w[i - 3].eq_ignore_ascii_case("frame") && w[i - 2].eq_ignore_ascii_case("gen") {
+                fg = fg.or(n);
+            } else {
+                fps = fps.or(n);
+            }
+        } else if w[i] == "ms/frame" && n.is_some() {
+            ms = ms.or(n);
+        }
+    }
+    (fps, fg, ms)
+}
+/// Where a frame's time went, from an fps log line: preparing (CPU), on the GPU, pipelines being made.
+fn frame_split(l: &str) -> (f32, f32, u32) {
+    let c = strip_ansi(l);
+    let before = |key: &str| -> Option<f32> {
+        let i = c.find(key)?;
+        c[..i].trim_end().rsplit(|ch: char| !(ch.is_ascii_digit() || ch == '.')).next()?.parse().ok()
+    };
+    (before(" preparing").unwrap_or(0.0), before(" on the GPU").unwrap_or(0.0), before(" being made").unwrap_or(0.0) as u32)
+}
+/// Windows' own counters: hard page reads per second, and the game's video memory (dedicated, shared).
+struct Counters {
+    q: isize,
+    reads: isize,
+    ded: isize,
+    shared: isize,
+    pid: u32,
+    /// the whole PC's CPU use and the graphics card's 3D use (%)
+    cpu: isize,
+    gpu: isize,
+}
+impl Counters {
+    fn new() -> Option<Counters> {
+        use windows_sys::Win32::System::Performance::{PdhAddEnglishCounterW, PdhOpenQueryW};
+        let mut q = 0isize;
+        let mut reads = 0isize;
+        unsafe {
+            if PdhOpenQueryW(std::ptr::null(), 0, &mut q) != 0 {
+                return None;
+            }
+            PdhAddEnglishCounterW(q, wide(r"\Memory\Page Reads/sec").as_ptr(), 0, &mut reads);
+        }
+        let (mut cpu, mut gpu) = (0isize, 0isize);
+        unsafe {
+            // Task Manager's CPU figure (Processor Utility), else the older one
+            if PdhAddEnglishCounterW(q, wide(r"\Processor Information(_Total)\% Processor Utility").as_ptr(), 0, &mut cpu) != 0 {
+                PdhAddEnglishCounterW(q, wide(r"\Processor(_Total)\% Processor Time").as_ptr(), 0, &mut cpu);
+            }
+            PdhAddEnglishCounterW(q, wide(r"\GPU Engine(*engtype_3D)\Utilization Percentage").as_ptr(), 0, &mut gpu);
+        }
+        Some(Counters { q, reads, ded: 0, shared: 0, pid: 0, cpu, gpu })
+    }
+    /// The PC's CPU use and the graphics card's 3D use, in % (read after `sample`).
+    fn usage(&self) -> (f32, f32) {
+        use windows_sys::Win32::System::Performance::*;
+        unsafe {
+            let mut v: PDH_FMT_COUNTERVALUE = std::mem::zeroed();
+            let cpu = if self.cpu != 0 && PdhGetFormattedCounterValue(self.cpu, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut v) == 0 { v.Anonymous.doubleValue } else { 0.0 };
+            let mut gpu = 0.0;
+            if self.gpu != 0 {
+                let (mut size, mut n) = (0u32, 0u32);
+                if PdhGetFormattedCounterArrayW(self.gpu, PDH_FMT_DOUBLE, &mut size, &mut n, std::ptr::null_mut()) == PDH_MORE_DATA {
+                    let mut buf = vec![0u8; size as usize];
+                    let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+                    if PdhGetFormattedCounterArrayW(self.gpu, PDH_FMT_DOUBLE, &mut size, &mut n, items) == 0 {
+                        gpu = (0..n as usize).map(|i| (*items.add(i)).FmtValue.Anonymous.doubleValue).sum::<f64>();
+                    }
+                }
+            }
+            (cpu.clamp(0.0, 100.0) as f32, gpu.clamp(0.0, 100.0) as f32)
+        }
+    }
+    /// (page reads/s, dedicated GB, shared GB) for this game process.
+    fn sample(&mut self, pid: u32) -> (f32, f32, f32) {
+        use windows_sys::Win32::System::Performance::*;
+        unsafe {
+            if pid != self.pid {
+                for c in [self.ded, self.shared] {
+                    if c != 0 {
+                        PdhRemoveCounter(c);
+                    }
+                }
+                PdhAddEnglishCounterW(self.q, wide(&format!(r"\GPU Process Memory(pid_{pid}_*)\Dedicated Usage")).as_ptr(), 0, &mut self.ded);
+                PdhAddEnglishCounterW(self.q, wide(&format!(r"\GPU Process Memory(pid_{pid}_*)\Shared Usage")).as_ptr(), 0, &mut self.shared);
+                self.pid = pid;
+            }
+            PdhCollectQueryData(self.q);
+            let one = |c: isize| -> f64 {
+                let mut v: PDH_FMT_COUNTERVALUE = std::mem::zeroed();
+                if c != 0 && PdhGetFormattedCounterValue(c, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut v) == 0 {
+                    v.Anonymous.doubleValue
+                } else {
+                    0.0
+                }
+            };
+            let sum = |c: isize| -> f64 {
+                if c == 0 {
+                    return 0.0;
+                }
+                let (mut size, mut n) = (0u32, 0u32);
+                if PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &mut size, &mut n, std::ptr::null_mut()) != PDH_MORE_DATA {
+                    return 0.0;
+                }
+                let mut buf = vec![0u8; size as usize];
+                let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+                if PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &mut size, &mut n, items) != 0 {
+                    return 0.0;
+                }
+                (0..n as usize).map(|i| (*items.add(i)).FmtValue.Anonymous.doubleValue).sum()
+            };
+            (one(self.reads) as f32, (sum(self.ded) / 1_073_741_824.0) as f32, (sum(self.shared) / 1_073_741_824.0) as f32)
+        }
+    }
+}
+/// CLOSE GAME (and the watchdog): closes the game the way its own X does (the window's close command,
+/// so it can finish a save), forces it after a few seconds if it is still there, then ends what its launch
+/// script left running so nothing keeps the build folder locked. A mark file first, so the run is written
+/// down as closed by the player and not as a crash. `force`: no waiting (it is stuck already).
+fn close_game(force: bool) {
     use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_CLOSE, WM_SYSCOMMAND};
+    let _ = std::fs::create_dir_all(mk_dir());
+    let _ = std::fs::write(mk_dir().join("closing-game.txt"), format!("{:?}", std::time::SystemTime::now()));
+    let h = GAME_HWND.load(Ordering::Relaxed);
+    if h != 0 && !force {
+        unsafe { PostMessageW(h as _, WM_SYSCOMMAND, SC_CLOSE as usize, 0) };
+    }
+    let wait = if force { 0 } else { 6 };
     let cmd = r#"
-$mark = Join-Path $env:LOCALAPPDATA 'ProjectMK\closing-game.txt'
-New-Item -ItemType Directory -Force (Split-Path $mark) | Out-Null
-Set-Content -LiteralPath $mark (Get-Date -Format o)
 $games = @(Get-CimInstance Win32_Process -Filter "Name='victory.exe'" | Where-Object { $_.CommandLine -match '\s(run|play)(\s|$)' })
-foreach ($g in $games) { $p = Get-Process -Id $g.ProcessId -ErrorAction SilentlyContinue; if ($p) { [void]$p.CloseMainWindow() } }
-$until = (Get-Date).AddSeconds(8)
+$until = (Get-Date).AddSeconds(WAIT)
 while ($games -and (Get-Process -Id $games.ProcessId -ErrorAction SilentlyContinue) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 300 }
 foreach ($g in $games) { Stop-Process -Id $g.ProcessId -Force -ErrorAction SilentlyContinue }
 # the launch scripts write how the run ended, then stop by themselves: give them a moment, then end what is left
@@ -823,8 +1082,9 @@ while ($scripts -and (Get-Process -Id $scripts.ProcessId -ErrorAction SilentlyCo
 $all = @(Get-CimInstance Win32_Process)
 function Stop-Tree($id) { foreach ($k in $all | Where-Object ParentProcessId -eq $id) { Stop-Tree $k.ProcessId }; Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
 foreach ($s in $scripts) { if (Get-Process -Id $s.ProcessId -ErrorAction SilentlyContinue) { Stop-Tree $s.ProcessId } }
-"#;
-    let _ = std::process::Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd]).creation_flags(0x0800_0000).spawn();
+"#
+    .replace("WAIT", &wait.to_string());
+    let _ = std::process::Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &cmd]).creation_flags(0x0800_0000).spawn();
 }
 
 /// Parses a "victory_gpu::host: 8.6 fps, 116.0 ms/frame (...), 4023 draws/frame" line.
@@ -984,7 +1244,10 @@ fn status_thread(work: PathBuf, engine: Arc<AtomicUsize>, out: Arc<Mutex<Status>
     let mut summary: (PathBuf, u64, String) = (PathBuf::new(), 0, String::new());
     let mut lasts_cache: HashMap<PathBuf, (u64, String, String)> = HashMap::new();
     let mut homed = false;
-    let summarise = |cache: &mut HashMap<PathBuf, (u64, String, String)>, run: &PathBuf| -> (String, String) {
+    let mut counters: Option<Counters> = None;
+    let mut had_window: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut stuck_since: Option<(u32, Instant)> = None;
+    let summarise =|cache: &mut HashMap<PathBuf, (u64, String, String)>, run: &PathBuf| -> (String, String) {
         let len = std::fs::metadata(run.join("stderr.log")).map(|m| m.len()).unwrap_or(0);
         let res = std::fs::metadata(run.join("result.json")).map(|m| m.len()).unwrap_or(0);
         let key = len.wrapping_add(res << 40);
@@ -1039,6 +1302,8 @@ fn status_thread(work: PathBuf, engine: Arc<AtomicUsize>, out: Arc<Mutex<Status>
             if p.name().to_string_lossy().eq_ignore_ascii_case("victory.exe") {
                 if p.cmd().iter().any(|a| a == "run" || a == "play") {
                     s.any_game = true; // some build's game is running (PLAY and updates wait)
+                    s.perf.pid = p.pid().as_u32();
+                    s.perf.ram = p.memory() as f32 / 1_073_741_824.0;
                     let path = p.exe().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
                     // which build it is (by its folder; the selected one if the path is hidden)
                     s.game_build = list.iter().find(|e| !e.exe_dir.is_empty() && path.contains(e.exe_dir)).map(|e| e.name).unwrap_or(eng.name).to_string();
@@ -1122,6 +1387,70 @@ fn status_thread(work: PathBuf, engine: Arc<AtomicUsize>, out: Arc<Mutex<Status>
             if let Some(e) = list.iter().find(|e| e.name == s.game_build) {
                 s.last_save = last_save_ago(&work, e);
             }
+        }
+        // The running game (any build): its window, live figures, perf.csv, and the close watchdog.
+        let win = if s.any_game { game_window(s.perf.pid) } else { None };
+        GAME_HWND.store(win.as_ref().map(|w| w.0).unwrap_or(0), Ordering::Relaxed);
+        if std::env::var_os("MK_OVERLAY_DEBUG").is_some() {
+            let line = format!("status: any_game={} pid={} win={:?} build={}\n", s.any_game, s.perf.pid, win.as_ref().map(|w| w.0), s.game_build);
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("mk-overlay.txt")) {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+        if s.any_game {
+            if let Some(e) = list.iter().find(|e| e.name == s.game_build) {
+                let rd = runs_dir(&work, e);
+                if let Some(run) = newest(&rd, e.runs.1, true) {
+                    let tail = read_tail(&run.join("stderr.log"), 262_144);
+                    if let Some(l) = tail.lines().rev().find(|l| fps_line(l).is_some()) {
+                        let (fps, ms, _) = fps_line(l).unwrap_or_default();
+                        (s.perf.fps, s.perf.ms) = (fps, ms);
+                        (s.perf.prep, s.perf.gpu, s.perf.being_made) = frame_split(l);
+                    }
+                    let set = std::fs::read_to_string(run.join("settings.json")).unwrap_or_default();
+                    let val = |k: &str| set.split(&format!("\"{k}\"")).nth(1).and_then(|r| r.split('"').nth(1)).unwrap_or("").to_string();
+                    s.perf.fg_x = if val("VICTORY_FRAMEGEN") == "1" { val("VICTORY_FRAMEGEN_X").parse().unwrap_or(2) } else { 0 };
+                    s.perf.dlss = if val("VICTORY_DLSS") == "1" { val("VICTORY_DLSS_MODE") } else { "off".into() };
+                    s.perf.console = val("VICTORY_MENU_CONSOLE");
+                    if counters.is_none() {
+                        counters = Counters::new();
+                    }
+                    if let Some(c) = counters.as_mut() {
+                        (s.perf.page_reads, s.perf.vram, s.perf.vram_shared) = c.sample(s.perf.pid);
+                        (s.perf.cpu, s.perf.gpu_use) = c.usage();
+                    }
+                    // one row per look (every 1.5 to 2 s) in the run folder: compare builds and settings later
+                    let csv = run.join("perf.csv");
+                    let head = if csv.exists() { "" } else { "time,fps,shown_fps,ms_per_frame,cpu_preparing_ms,gpu_ms,pipelines_being_made,game_ram_gb,free_ram_gb,commit_used_gb,commit_limit_gb,page_reads_per_s,vram_gb,vram_shared_gb\n" };
+                    let p = &s.perf;
+                    let m = mem_now();
+                    let shown = if p.fg_x >= 2 { p.fps * p.fg_x as f32 } else { p.fps };
+                    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                    let row = format!("{head}{secs},{:.1},{:.1},{:.1},{:.1},{:.1},{},{:.2},{:.2},{:.2},{:.2},{:.0},{:.2},{:.2}\n", p.fps, shown, p.ms, p.prep, p.gpu, p.being_made, p.ram, m.ram_free, m.limit - m.commit_free, m.limit, p.page_reads, p.vram, p.vram_shared);
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&csv) {
+                        let _ = f.write_all(row.as_bytes());
+                    }
+                    // The game was told to close (its X, CLOSE GAME, Alt+F4: builds log "window closed") or its
+                    // window is gone, but it is still running 10 s later: it is stuck, so end it.
+                    let closing = tail.lines().rev().take(400).any(|l| l.contains("window closed") || l.contains("suspending the title"));
+                    let lost = had_window.contains(&s.perf.pid) && win.is_none();
+                    if win.is_some() {
+                        had_window.insert(s.perf.pid);
+                    }
+                    if closing || lost {
+                        let since = *stuck_since.get_or_insert((s.perf.pid, Instant::now()));
+                        if since.0 == s.perf.pid && since.1.elapsed() > Duration::from_secs(10) {
+                            close_game(true);
+                            stuck_since = None;
+                        }
+                    } else {
+                        stuck_since = None;
+                    }
+                }
+            }
+        } else {
+            had_window.clear();
+            stuck_since = None;
         }
         GAME_ON.store(s.any_game, Ordering::Relaxed);
         if let Ok(mut l) = LAST_SAVE.lock() {
@@ -1284,7 +1613,8 @@ fn status_thread(work: PathBuf, engine: Arc<AtomicUsize>, out: Arc<Mutex<Status>
         let slept = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(250));
-            let wait = match HIDDEN.load(Ordering::Relaxed) { 0 => 1500, 1 => 4000, _ => 60_000 };
+            // a game running: every 1.5 s even when hidden (overlay, perf.csv, the close watchdog)
+            let wait = if GAME_ON.load(Ordering::Relaxed) { 1500 } else { match HIDDEN.load(Ordering::Relaxed) { 0 => 1500, 1 => 4000, _ => 60_000 } };
             if slept.elapsed() >= Duration::from_millis(wait) {
                 break;
             }
@@ -1306,6 +1636,10 @@ struct GameSettings {
     fps: usize,
     /// Frame generation: 0 off, else frames shown per frame drawn (2 to 4).
     fg: u32,
+    /// 0 a window, 1 full screen (each build's own switch: VICTORY_DISPLAY or VICTORY_FULLSCREEN).
+    display: usize,
+    /// The launcher's overlay over the game: 0 off, 1 fps only, 2 detailed.
+    overlay: usize,
 }
 /// The graphics card's name from the display adapters' registry keys, NVIDIA first
 /// (for example "NVIDIA GeForce RTX 4080").
@@ -1399,7 +1733,7 @@ fn best_settings(gpu: &str, vram: f32, screen: (i32, i32), ram: f32, cur: &GameS
     why.push(match fgm { 0 => "FRAME GENERATION OFF: needs an RTX 40 or newer".into(), 2 => "FRAME GENERATION 2X: RTX 40 card".into(), _ => "FRAME GENERATION 3X: RTX 50 card".into() });
     let workers = if ram >= 60.0 { 12 } else if ram >= 44.0 { 8 } else if ram >= 28.0 { 4 } else { 2 };
     why.push(format!("{workers} SHADER WORKERS: {ram:.0} GB of RAM (set when it starts)"));
-    (GameSettings { series_x, dlss, res, fps: cur.fps, fg }, why)
+    (GameSettings { series_x, dlss, res, fps: cur.fps, fg, display: cur.display, overlay: cur.overlay }, why)
 }
 /// %LOCALAPPDATA%\victory\victory-settings.txt, the file the in-game F1 menu writes.
 fn menu_file() -> PathBuf {
@@ -1417,7 +1751,10 @@ fn load_game_settings() -> GameSettings {
     let res = GRES.iter().position(|r| *r == get("VICTORY_MENU_RES")).unwrap_or(0);
     let fps = match get("VICTORY_MENU_FPS").parse::<u32>().unwrap_or(1000) { 0..=30 => 0, 31..=60 => 1, 61..=120 => 2, _ => 3 };
     let fg = match get("VICTORY_MENU_FRAMEGEN").parse::<u32>().unwrap_or(0) { 0 => 0, n => n.clamp(2, 4) };
-    GameSettings { series_x, dlss, res, fps, fg }
+    // full screen: either build's switch counts (the F1 menu of some builds writes its own)
+    let display = usize::from(get("VICTORY_DISPLAY") == "fullscreen" || get("VICTORY_FULLSCREEN") == "1");
+    let overlay = get("VICTORY_MENU_OVERLAY").parse::<usize>().unwrap_or(0).min(2);
+    GameSettings { series_x, dlss, res, fps, fg, display, overlay }
 }
 /// Writes only the launcher's keys; every other line (controller choice, presets...) is kept.
 fn save_game_settings(g: &GameSettings) -> std::io::Result<()> {
@@ -1431,6 +1768,10 @@ fn save_game_settings(g: &GameSettings) -> std::io::Result<()> {
         ("VICTORY_MENU_RES", GRES[g.res].into()),
         ("VICTORY_MENU_FPS", GFPS[g.fps].into()),
         ("VICTORY_MENU_FRAMEGEN", g.fg.to_string()),
+        // full screen for any build: the switch each build reads (one it does not know is ignored; empty: unset)
+        ("VICTORY_DISPLAY", if g.display == 1 { "fullscreen".into() } else { String::new() }),
+        ("VICTORY_FULLSCREEN", if g.display == 1 { "1".into() } else { String::new() }),
+        ("VICTORY_MENU_OVERLAY", g.overlay.to_string()),
     ];
     let mut out: Vec<String> = Vec::new();
     let mut done = vec![false; mine.len()];
@@ -1502,8 +1843,11 @@ struct SettingsUi {
     inst_err: String,
     /// The launcher folder that already has your builds (a download run while one is set up).
     home_builds: Option<String>,
-    /// A build just installed or updated that is not preloaded: the PRELOAD IT NOW? box.
-    pre_ask: Option<String>,
+    /// PATCH NOTES panel: open, its slide, and its lines (kind 0 version, 1 point, 2 text).
+    patch_open: bool,
+    patch_anim: f32,
+    patch_lines: Vec<(u8, String)>,
+    patch_scroll: usize,
     /// The selected build and DLSS: 0 fine (or not known), 2 its source has no DLSS, 3 NVIDIA's files missing.
     build_dlss: u8,
 }
@@ -1532,6 +1876,10 @@ mod tests {
     }
     #[test]
     fn launcher_versions_compare() {
+        // the overlay's readers: the window title (with and without frame generation) and the log line
+        assert_eq!(title_fps("Americas | VIctory 16 fps (frame gen 33 fps) 60.7 ms/frame"), (Some(16.0), Some(33.0), Some(60.7)));
+        assert_eq!(title_fps("Americas | VIctory 677 fps 1.5 ms/frame 11 draws/frame"), (Some(677.0), None, Some(1.5)));
+        assert_eq!(frame_split("14.3 fps, 69.7 ms/frame (44.2 preparing: copies 22.7 ms; 8.9 on the GPU; 11.7 copying back), dropped 227 (1 being made)"), (44.2, 8.9, 1));
         assert!(newer_version("v1.2.0", "1.1.0"));
         assert!(newer_version("v1.10", "1.9.3"));
         assert!(!newer_version("v1.1.0", "1.1.0"));
@@ -1551,7 +1899,7 @@ mod tests {
     }
     #[test]
     fn best_settings_follow_the_hardware() {
-        let cur = GameSettings { series_x: false, dlss: 2, res: 0, fps: 1, fg: 0 };
+        let cur = GameSettings { series_x: false, dlss: 2, res: 0, fps: 1, fg: 0, display: 0, overlay: 0 };
         // the 4080 SUPER PC: 16 GB card, 4K screen, 32 GB RAM
         let (g, why) = best_settings("NVIDIA GeForce RTX 4080 SUPER", 16.0, (3840, 2160), 31.8, &cur);
         assert!(g.series_x && g.res == 2 && GDLSS[g.dlss].0 == "performance" && g.fg == 2 && g.fps == 1);
@@ -2035,7 +2383,7 @@ impl Renderer {
         let iw = pw - 72.0;
         let head = self.text.shape(F::Heavy, "SETTINGS", 34.0, 2.0);
         draw_shape(pm, &head, ix, 84.0, &solid(c(255.0 * a, 255, 255, 255)), ts);
-        let sub = self.text.shape(F::Ui, if set.tab == 1 { "How the launcher behaves on this PC, and where builds go." } else { "Same as the F1 menu in game. Used the next time you play." }, 13.0, 0.2);
+        let sub = self.text.shape(F::Ui, if set.tab == 1 { "How the launcher behaves on this PC, and where builds go." } else if set.tab == 2 { "How the game shows on screen, and the overlay over it." } else { "Same as the F1 menu in game. Used the next time you play." }, 13.0, 0.2);
         draw_shape(pm, &sub, ix, 108.0, &solid(c(200.0 * a, 196, 192, 214)), ts);
         let hx = self.hover_amount("set_close", hover == Some("set_close"));
         let (cx, cy) = (x0 + pw - 50.0, 62.0);
@@ -2057,10 +2405,13 @@ impl Renderer {
         };
         let mut y = 124.0;
         let step = 56.0;
-        self.seg(pm, ts, ix, y, iw, &[("set_tab_0", "GAME"), ("set_tab_1", "LAUNCHER")], set.tab as usize, true, hover, a);
+        // tabs: GAME, DISPLAY, LAUNCHER (set.tab 0, 2, 1)
+        self.seg(pm, ts, ix, y, iw, &[("set_tab_0", "GAME"), ("set_tab_2", "DISPLAY"), ("set_tab_1", "LAUNCHER")], [0, 2, 1][set.tab.min(2) as usize], true, hover, a);
         y += 50.0;
         if set.tab == 1 {
             self.launcher_tab(pm, hover, set, ts, ix, iw, y, a);
+        } else if set.tab == 2 {
+            self.display_tab(pm, hover, set, ts, ix, iw, y, a);
         } else {
         label(self, pm, "CONSOLE", y, if d.series_x { "More detail, needs more video memory" } else { "Lighter, best for 8 GB cards" });
         self.seg(pm, ts, ix, y + 22.0, iw, &[("g_s", "SERIES S"), ("g_x", "SERIES X")], if d.series_x { 1 } else { 0 }, true, hover, a);
@@ -2141,7 +2492,40 @@ impl Renderer {
 
     /// SETTINGS > LAUNCHER: the tray, old run logs, and where builds go.
     #[allow(clippy::too_many_arguments)]
-    fn launcher_tab(&mut self, pm: &mut Pixmap, hover: Option<&'static str>, set: &mut SettingsUi, ts: Transform, ix: f32, iw: f32, y0: f32, a: f32) {
+    /// SETTINGS > DISPLAY: window or full screen (each build's own switch), and the overlay over the game.
+    #[allow(clippy::too_many_arguments)]
+    fn display_tab(&mut self, pm: &mut Pixmap, hover: Option<&'static str>, set: &mut SettingsUi, ts: Transform, ix: f32, iw: f32, y0: f32, a: f32) {
+        let d = set.g_draft.clone();
+        let mut y = y0;
+        let label = |s: &mut Self, pm: &mut Pixmap, txt: &str, y: f32| {
+            let l = s.text.shape(F::Bold, txt, 10.0, 2.4);
+            draw_shape(pm, &l, ix, y + 13.0, &solid(cg(220.0 * a, GOLD)), ts);
+        };
+        let say = |s: &mut Self, pm: &mut Pixmap, txt: &str, y: f32| {
+            let l = s.text.shape(F::Ui, txt, 12.0, 0.1);
+            draw_shape(pm, &l, ix, y, &solid(c(180.0 * a, 196, 192, 214)), ts);
+        };
+        label(self, pm, "SHOW THE GAME IN", y);
+        self.seg(pm, ts, ix, y + 22.0, iw, &[("g_disp_0", "A WINDOW"), ("g_disp_1", "FULL SCREEN")], d.display, true, hover, a);
+        say(self, pm, "Full screen fills the screen without a border, on any build.", y + 82.0);
+        say(self, pm, "Some builds also switch with Alt+Enter while playing.", y + 100.0);
+        y += 130.0;
+        label(self, pm, "PERFORMANCE OVERLAY", y);
+        self.seg(pm, ts, ix, y + 22.0, iw, &[("g_ov_0", "OFF"), ("g_ov_1", "FPS"), ("g_ov_2", "DETAILED")], d.overlay, true, hover, a);
+        let lines: &[&str] = match d.overlay {
+            0 => &["No overlay over the game."],
+            1 => &["Frames per second (with frame generation) and frame time,", "in the game's top-left corner."],
+            _ => &["Also: CPU vs GPU time, game RAM, paging to disk, video", "memory, pipelines being made, and warnings."],
+        };
+        for (k, l) in lines.iter().enumerate() {
+            say(self, pm, l, y + 82.0 + k as f32 * 18.0);
+        }
+        y += 130.0;
+        say(self, pm, "Ctrl+Shift+F10 hides or shows it while playing. It is the same on", y);
+        say(self, pm, "every build. Each run also saves its numbers in perf.csv.", y + 18.0);
+    }
+
+    fn launcher_tab(&mut self,pm: &mut Pixmap, hover: Option<&'static str>, set: &mut SettingsUi, ts: Transform, ix: f32, iw: f32, y0: f32, a: f32) {
         let label = |s: &mut Self, pm: &mut Pixmap, txt: &str, y: f32, right: &str| {
             let l = s.text.shape(F::Bold, txt, 10.0, 2.4);
             draw_shape(pm, &l, ix, y + 13.0, &solid(cg(220.0 * a, GOLD)), ts);
@@ -2240,41 +2624,6 @@ impl Renderer {
             fill(pm, rrect(px - g, py - g, pw + 2.0 * g, ph + 2.0 * g, 3.0 + g), &solid(cg(18.0, GOLD)), ts);
         }
         self.button_gold(pm, ts, "inst_go", px, py, pw, ph, "INSTALL", !dir.is_empty(), hover, 1.0);
-    }
-
-    /// After a build is installed or updated: offer to preload it (with what that build can preload with).
-    fn pre_ask_gate(&mut self, pm: &mut Pixmap, t: f32, hover: Option<&'static str>, name: &str, kind: &str, ts: Transform) {
-        fill(pm, rect_path(0.0, 64.0, W, H - 64.0), &solid(c(200.0, 4, 3, 12)), ts);
-        self.hits.push(Hit { id: "pa_dim", x: 0.0, y: 64.0, w: W, h: H - 64.0, on: false });
-        let (bw, bh) = (600.0, 300.0);
-        let (bx, by) = ((W - bw) / 2.0, (H - bh) / 2.0 + 10.0);
-        fill(pm, rrect(bx, by, bw, bh, 6.0), &lin(0.0, by, 0.0, by + bh, &[(0.0, c(255.0, 20, 16, 38)), (1.0, c(255.0, 10, 8, 22))]), ts);
-        stroke(pm, rrect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 6.0), 1.0, cg(160.0, GOLD), ts);
-        let head = self.text.shape(F::Heavy, "PRELOAD IT NOW?", 28.0, 1.6);
-        draw_shape(pm, &head, bx + (bw - head.width) / 2.0, by + 58.0, &solid(c(255.0, 255, 255, 255)), ts);
-        let nm = self.fit(F::Bold, name, 13.0, bw - 80.0);
-        draw_shape(pm, &nm, bx + (bw - nm.width) / 2.0, by + 86.0, &solid(cg(240.0, GOLD)), ts);
-        let how = match kind {
-            "preload" => "This build preloads its shaders and pipelines before you play.",
-            "shaders+warm" => "This build translates every shader, then makes the pipelines earlier runs used.",
-            "shaders" => "This build translates every shader ahead of time.",
-            _ => "This build makes its pipelines ahead of time.",
-        };
-        let lines = [how, "Without it the first start can stutter or go black while they are made.", "It takes about 5 to 10 minutes, once (and again after an update)."];
-        for (k, l) in lines.iter().enumerate() {
-            let s = self.fit(F::Ui, l, 13.5, bw - 60.0);
-            draw_shape(pm, &s, bx + (bw - s.width) / 2.0, by + 124.0 + k as f32 * 22.0, &solid(c(215.0, 196, 192, 214)), ts);
-        }
-        let pulse = 0.5 + 0.5 * (t * 2.6).sin();
-        let (pw, ph) = (220.0, 44.0);
-        let px = bx + bw / 2.0 - pw - 8.0;
-        let py = by + bh - 74.0;
-        for j in [2.0f32, 1.0] {
-            let g = j * (2.0 + 2.0 * pulse);
-            fill(pm, rrect(px - g, py - g, pw + 2.0 * g, ph + 2.0 * g, 3.0 + g), &solid(cg(18.0, GOLD)), ts);
-        }
-        self.button_gold(pm, ts, "pa_yes", px, py, pw, ph, "PRELOAD NOW", true, hover, 1.0);
-        self.button_ghost(pm, ts, "pa_no", bx + bw / 2.0 + 8.0, py, pw, ph, "LATER", true, hover, 1.0);
     }
 
     /// First start: nothing works until the game folder is chosen.
@@ -2539,6 +2888,89 @@ impl Renderer {
         self.button_ghost(pm, ts, "news_cancel", ix + bw + 12.0, by, bw, 38.0, "CLOSE", true, hover, a);
     }
 
+    /// PATCH NOTES: what changed in each launcher version, newest first.
+    fn patch_drawer(&mut self, pm: &mut Pixmap, st: &Status, hover: Option<&'static str>, set: &mut SettingsUi, ts: Transform) {
+        let target = if set.patch_open { 1.0 } else { 0.0 };
+        set.patch_anim += (target - set.patch_anim) * 0.2;
+        if !set.patch_open && set.patch_anim < 0.004 {
+            set.patch_anim = 0.0;
+            return;
+        }
+        let a = set.patch_anim;
+        fill(pm, rect_path(0.0, 0.0, W, H), &solid(c(150.0 * a, 0, 0, 0)), ts);
+        if set.patch_open {
+            self.hits.push(Hit { id: "patch_dim", x: 0.0, y: 56.0, w: W, h: H - 56.0, on: true });
+        }
+        let pw = 560.0;
+        let x0 = W - pw * a;
+        fill(pm, rect_path(x0, 0.0, pw, H), &lin(x0, 0.0, x0 + pw, 0.0, &[(0.0, c(246.0, 14, 12, 28)), (1.0, c(250.0, 8, 7, 18))]), ts);
+        line(pm, x0, 0.0, x0, H, 1.2, cg(140.0 * a, GOLD), ts);
+        self.hits.push(Hit { id: "patch_panel", x: x0, y: 0.0, w: pw, h: H, on: false });
+        let ix = x0 + 36.0;
+        let iw = pw - 72.0;
+        let head = self.text.shape(F::Heavy, "PATCH NOTES", 34.0, 2.0);
+        draw_shape(pm, &head, ix, 84.0, &solid(c(255.0 * a, 255, 255, 255)), ts);
+        let sub = match &st.launcher_new {
+            Some(tag) => format!("You have {VERSION}. {} is out: UPDATE in the sidebar.", tag.trim_start_matches(['v', 'V'])),
+            None => format!("You have {VERSION}, the newest."),
+        };
+        let sub = self.text.shape(F::Ui, &sub, 13.0, 0.2);
+        draw_shape(pm, &sub, ix, 108.0, &solid(c(200.0 * a, 196, 192, 214)), ts);
+        let hx = self.hover_amount("patch_close", hover == Some("patch_close"));
+        let (cx, cy) = (x0 + pw - 50.0, 62.0);
+        if hx > 0.02 {
+            fill(pm, rrect(cx - 16.0, cy - 15.0, 32.0, 30.0, 4.0), &solid(c(40.0 * hx, 255, 255, 255)), ts);
+        }
+        line(pm, cx - 6.0, cy - 6.0, cx + 6.0, cy + 6.0, 1.6, c(230.0 * a, 255, 255, 255), ts);
+        line(pm, cx + 6.0, cy - 6.0, cx - 6.0, cy + 6.0, 1.6, c(230.0 * a, 255, 255, 255), ts);
+        self.hits.push(Hit { id: "patch_close", x: cx - 16.0, y: cy - 15.0, w: 32.0, h: 30.0, on: true });
+        // the lines, wrapped to the panel, as many as fit above the buttons
+        let mut y = 132.0;
+        let bottom = 530.0;
+        for (kind, text) in set.patch_lines.clone().into_iter().skip(set.patch_scroll) {
+            if y > bottom || (kind == 0 && y > bottom - 50.0) {
+                break;
+            }
+            match kind {
+                0 => {
+                    y += if y > 140.0 { 14.0 } else { 0.0 };
+                    let s = self.text.shape(F::Heavy, &text, 17.0, 1.2);
+                    draw_shape(pm, &s, ix, y + 18.0, &solid(cg(255.0 * a, GOLD)), ts);
+                    y += 26.0;
+                }
+                _ => {
+                    let indent = if kind == 1 { 16.0 } else { 0.0 };
+                    if kind == 1 {
+                        fill(pm, PathBuilder::from_circle(ix + 4.0, y + 11.0, 2.3), &solid(cg(210.0 * a, GOLD)), ts);
+                    }
+                    // word wrap
+                    let mut lineb = String::new();
+                    for word in text.split_whitespace() {
+                        let tryl = if lineb.is_empty() { word.to_string() } else { format!("{lineb} {word}") };
+                        if self.text.shape(F::Ui, &tryl, 12.5, 0.1).width > iw - indent && !lineb.is_empty() {
+                            let s = self.text.shape(F::Ui, &lineb, 12.5, 0.1);
+                            draw_shape(pm, &s, ix + indent, y + 15.0, &solid(c(225.0 * a, 230, 226, 244)), ts);
+                            y += 18.0;
+                            lineb = word.to_string();
+                        } else {
+                            lineb = tryl;
+                        }
+                    }
+                    if !lineb.is_empty() {
+                        let s = self.text.shape(F::Ui, &lineb, 12.5, 0.1);
+                        draw_shape(pm, &s, ix + indent, y + 15.0, &solid(c(225.0 * a, 230, 226, 244)), ts);
+                        y += 18.0;
+                    }
+                    y += 4.0;
+                }
+            }
+        }
+        let by = 548.0;
+        let bw = (iw - 12.0) / 2.0;
+        self.button_ghost(pm, ts, "patch_github", ix, by, bw, 38.0, "ALL NOTES ON GITHUB", true, hover, a);
+        self.button_ghost(pm, ts, "patch_close2", ix + bw + 12.0, by, bw, 38.0, "CLOSE", true, hover, a);
+    }
+
     /// MANAGE panel for one build: why its last run went wrong, its saves, and DELETE BUILD.
     #[allow(clippy::too_many_arguments)]
     fn manage_drawer(&mut self, pm: &mut Pixmap, t: f32, st: &Status, hover: Option<&'static str>, set: &mut SettingsUi, ts: Transform) {
@@ -2653,6 +3085,13 @@ impl Renderer {
             1 => {
                 for (dx, dy) in [(0.0, 0.0), (10.0, 0.0), (0.0, 10.0), (10.0, 10.0)] {
                     fill(pm, rrect(x + dx, y + dy - 1.0, 8.0, 8.0, 1.5), &solid(col), ts);
+                }
+            }
+            3 => {
+                // a page with lines (notes)
+                stroke(pm, rrect(x + 2.5, y - 1.5, 13.0, 18.0, 2.0), 1.6, col, ts);
+                for k in 0..3 {
+                    line(pm, x + 6.0, y + 4.0 + k as f32 * 4.5, x + 12.0, y + 4.0 + k as f32 * 4.5, 1.4, col, ts);
                 }
             }
             _ => {
@@ -2866,7 +3305,7 @@ impl Renderer {
                 const DL: [&str; 6] = ["dlss_0", "dlss_1", "dlss_2", "dlss_3", "dlss_4", "dlss_5"];
                 if running_here {
                     let armed = self.close_armed > t;
-                    self.button_danger(pm, ts, "close_game", bx, by, bw, bh, if armed { "SURE?" } else { "CLOSE GAME" }, hover, ka);
+                    self.button_danger(pm, ts, "close_game", bx, by, bw, bh, if armed { "CLOSING..." } else { "CLOSE GAME" }, hover, ka);
                 } else if r.state == "NEW" {
                     self.button_gold(pm, ts, UP[slot], bx, by, bw, bh, "UPDATE", can, hover, ka);
                 } else if dlss_missing {
@@ -3083,13 +3522,13 @@ impl Renderer {
         // a game is open: close it from here (even a frozen one)
         if st.any_game {
             let armed = self.close_armed > t;
-            self.button_danger(pm, ts, "close_game", ux, y + 8.0, 170.0, 46.0, if armed { "CLICK AGAIN" } else { "CLOSE GAME" }, hover, pa);
+            self.button_danger(pm, ts, "close_game", ux, y + 8.0, 170.0, 46.0, if armed { "CLOSING..." } else { "CLOSE GAME" }, hover, pa);
             let note = if armed {
-                if st.last_save.is_empty() { "Unsaved progress will be lost".to_string() } else { format!("Unsaved progress is lost. Last save {}", st.last_save.to_lowercase()) }
+                "Closing it the way its X does".to_string()
             } else if st.last_save.is_empty() {
-                String::new()
+                "Progress since your last save is lost".to_string()
             } else {
-                format!("Last save {}", st.last_save.to_lowercase())
+                format!("Last save {}: later progress is lost", st.last_save.to_lowercase())
             };
             if !note.is_empty() {
                 let ns = self.text.shape(F::Ui, &note, 12.0, 0.1);
@@ -3106,6 +3545,31 @@ impl Renderer {
             let l2 = self.text.shape(F::Ui, &format!("{:.0} GB for {:.0} GB of RAM. Click to fix", st.mem.limit, st.mem.ram), 12.0, 0.1);
             draw_shape(pm, &l2, ux + 18.0, y + 46.0, &solid(c(210.0 * pa, 230, 220, 230)), ts);
             self.hits.push(Hit { id: "pagefile", x: ux, y: y + 8.0, w: 250.0, h: 46.0, on: true });
+            ux += 262.0;
+        }
+        // a quiet tip next to PLAY: this build can preload and has not (click: preload; x: not now)
+        let cp = st.caps.iter().find(|c| c.0 == ename).map(|c| c.1.clone());
+        if let Some(cp) = cp.filter(|c| matches!(c.pre, "no" | "stale" | "failed") && !matches!(c.preload.as_str(), "none" | "unknown") && !c.later && !busy) {
+            let tw = 250.0;
+            let hp = self.hover_amount("pre_tip", hover == Some("pre_tip"));
+            fill(pm, rrect(ux, y + 8.0, tw, 46.0, 6.0), &solid(c((18.0 + 22.0 * hp) * pa, 255, 255, 255)), ts);
+            stroke(pm, rrect(ux + 0.5, y + 8.5, tw - 1.0, 45.0, 6.0), 1.0, cg((90.0 + 110.0 * hp) * pa, GOLD), ts);
+            let (t1, t2) = match cp.pre {
+                "stale" => ("PRELOAD AGAIN", "It changed: preload for a smooth start"),
+                "failed" => ("PRELOAD DIDN'T FINISH", "Click to try again"),
+                _ => ("PRELOAD RECOMMENDED", "Loads quicker, much less stutter"),
+            };
+            let l1 = self.text.shape(F::Bold, t1, 11.0, 2.0);
+            draw_shape(pm, &l1, ux + 16.0, y + 29.0, &solid(cg(255.0 * pa, GOLD)), ts);
+            let l2 = self.text.shape(F::Ui, t2, 11.5, 0.1);
+            draw_shape(pm, &l2, ux + 16.0, y + 46.0, &solid(c(200.0 * pa, 220, 216, 236)), ts);
+            self.hits.push(Hit { id: "pre_tip", x: ux, y: y + 8.0, w: tw - 30.0, h: 46.0, on: true });
+            // small x: not now
+            let hx = self.hover_amount("pre_later", hover == Some("pre_later"));
+            let (cx, cy) = (ux + tw - 16.0, y + 22.0);
+            line(pm, cx - 4.0, cy - 4.0, cx + 4.0, cy + 4.0, 1.3, c((120.0 + 120.0 * hx) * pa, 255, 255, 255), ts);
+            line(pm, cx + 4.0, cy - 4.0, cx - 4.0, cy + 4.0, 1.3, c((120.0 + 120.0 * hx) * pa, 255, 255, 255), ts);
+            self.hits.push(Hit { id: "pre_later", x: cx - 12.0, y: cy - 12.0, w: 24.0, h: 24.0, on: true });
             ux += 262.0;
         }
         // update nudge next to PLAY when this build has updates waiting
@@ -3181,11 +3645,11 @@ impl Renderer {
         draw_shape(pm, &tag, ox + 72.0, 57.0, &solid(c(150.0 * a, 196, 192, 214)), ts);
 
         let new_count = st.repos.iter().filter(|r| r.state == "NEW").count();
-        let items: [(&'static str, &'static str, &str, u8); 3] = [("nav_home", "sel_home", "HOME", 0), ("nav_builds", "sel_builds", "BUILDS", 1), ("settings", "sel_settings", "SETTINGS", 2)];
+        let items: [(&'static str, &'static str, &str, u8); 4] = [("nav_home", "sel_home", "HOME", 0), ("nav_builds", "sel_builds", "BUILDS", 1), ("settings", "sel_settings", "SETTINGS", 2), ("patch", "sel_patch", "PATCH NOTES", 3)];
         for (k, (id, sel_id, label, kind)) in items.iter().enumerate() {
             let y = 112.0 + k as f32 * 48.0;
             let ka = a * ease(((t - 0.9) / 0.5 - k as f32 * 0.2).clamp(0.0, 1.0));
-            let on = if *kind == 2 { set.open } else { set.page == *kind && !set.open };
+            let on = match kind { 2 => set.open, 3 => set.patch_open, _ => set.page == *kind && !set.open && !set.patch_open };
             let sel = self.hover_amount(*sel_id, on);
             let hv = self.hover_amount(*id, hover == Some(*id));
             fill(pm, rrect(ox + 14.0, y, sw - 28.0, 40.0, 5.0), &solid(c((16.0 * hv + 26.0 * sel) * ka, 255, 255, 255)), ts);
@@ -3195,6 +3659,12 @@ impl Renderer {
             self.nav_icon(pm, *kind, ox + 32.0, y + 13.0, col, t * 0.6 * hv, ts);
             let lb = self.text.shape(F::Bold, label, 12.0, 2.4);
             draw_shape(pm, &lb, ox + 62.0, y + 25.0, &solid(col), ts);
+            if *kind == 3 && st.launcher_new.is_some() {
+                let nb = self.text.shape(F::Bold, "NEW", 9.0, 1.5);
+                let bw = nb.width + 14.0;
+                fill(pm, rrect(ox + sw - 32.0 - bw, y + 10.0, bw, 20.0, 10.0), &solid(cg(255.0 * ka, GOLD)), ts);
+                draw_shape(pm, &nb, ox + sw - 32.0 - bw + 7.0, y + 24.0, &solid(cg(255.0 * ka, INK)), ts);
+            }
             if *kind == 1 && new_count > 0 {
                 let blink = 0.75 + 0.25 * (t * 3.0).sin();
                 let nb = self.text.shape(F::Bold, &format!("{new_count}"), 10.5, 0.5);
@@ -3206,7 +3676,7 @@ impl Renderer {
         }
         // a newer launcher on GitHub: one click updates it
         if let Some(tag) = &st.launcher_new {
-            let (cx, cy, cw) = (ox + 14.0, 270.0, sw - 28.0);
+            let (cx, cy, cw) = (ox + 14.0, 320.0, sw - 28.0);
             let blink = 0.8 + 0.2 * (t * 2.5).sin();
             fill(pm, rrect(cx, cy, cw, 92.0, 5.0), &solid(c(20.0 * a, 255, 255, 255)), ts);
             stroke(pm, rrect(cx + 0.5, cy + 0.5, cw - 1.0, 91.0, 5.0), 1.0, cg(150.0 * a * blink, GOLD), ts);
@@ -3270,15 +3740,13 @@ impl Renderer {
 
         self.drawer(pm, hover, set, ts);
         self.news_drawer(pm, st, hover, set, ts);
+        self.patch_drawer(pm, st, hover, set, ts);
         self.manage_drawer(pm, t, st, hover, set, ts);
         self.add_drawer(pm, t, st, hover, set, ts);
         if set.install_mode {
             self.install_gate(pm, t, hover, set, ts);
         } else if set.need_game {
             self.game_gate(pm, t, hover, ts);
-        } else if let Some(name) = set.pre_ask.clone() {
-            let kind = st.caps.iter().find(|c| c.0 == name).map(|c| c.1.preload.clone()).unwrap_or_default();
-            self.pre_ask_gate(pm, t, hover, &name, &kind, ts);
         }
 
         // ---- toast
@@ -3542,7 +4010,10 @@ fn find_root() -> (PathBuf, bool) {
     if let Ok(exe) = std::env::current_exe() {
         here = exe.ancestors().find(|d| d.join("work").join("mk-repos.ps1").exists()).or_else(|| exe.parent()).map(|d| d.to_path_buf()).unwrap_or(here);
     }
-    if !has_builds(&here) {
+    // screenshots (--snapshot) show only the folder the exe is in: a clean test copy stays clean even
+    // while another launcher on this PC writes down where its builds are
+    let snapshot = std::env::args().any(|a| a == "--snapshot");
+    if !has_builds(&here) && !snapshot {
         let home = std::fs::read_to_string(home_file()).ok().map(|s| PathBuf::from(s.trim().trim_start_matches('\u{feff}').trim()));
         if let Some(home) = home.filter(|h| !h.as_os_str().is_empty() && *h != here && has_builds(h)) {
             return (home, true);
@@ -3746,7 +4217,7 @@ unsafe extern "system" fn tray_proc(h: *mut c_void, m: u32, w: usize, l: isize) 
                         let ago = LAST_SAVE.lock().map(|s| s.to_lowercase()).unwrap_or_default();
                         let msg = if ago.is_empty() { "Close the game?\n\nProgress since your last save will be lost.".to_string() } else { format!("Close the game?\n\nProgress since your last save ({ago}) will be lost.") };
                         if MessageBoxW(h, wide(&msg).as_ptr(), wide("Project MK").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND) == IDYES {
-                            close_game();
+                            close_game(false);
                             tray_ask(1);
                         }
                     }
@@ -3764,8 +4235,12 @@ unsafe extern "system" fn tray_proc(h: *mut c_void, m: u32, w: usize, l: isize) 
     // Ctrl+Shift+F12: close the game even when its window is frozen over everything (no question:
     // a frozen game cannot show one, and the keys are hard to press by accident)
     if m == WM_HOTKEY {
-        if GAME_ON.load(Ordering::Relaxed) {
-            close_game();
+        if w == 2 {
+            // Ctrl+Shift+F10: overlay on / off
+            OVERLAY_HIDDEN.fetch_xor(true, Ordering::Relaxed);
+            tray_ask(8);
+        } else if GAME_ON.load(Ordering::Relaxed) {
+            close_game(false);
             tray_ask(1);
         }
         return 0;
@@ -3778,6 +4253,194 @@ unsafe extern "system" fn tray_proc(h: *mut c_void, m: u32, w: usize, l: isize) 
     DefWindowProcW(h, m, w, l)
 }
 
+// ---------------------------------------------------------------- overlay over the game
+/// A small see-through window over the game's top-left corner: clicks go through it, it never takes the
+/// focus, and it shows only while the game is in front. Drawn here, so it is the same on every build.
+struct Overlay {
+    hwnd: *mut c_void,
+    shown: bool,
+}
+impl Overlay {
+    fn new() -> Option<Overlay> {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
+            let inst = GetModuleHandleW(std::ptr::null());
+            let class = wide("ProjectMKOverlay");
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(DefWindowProcW);
+            wc.hInstance = inst;
+            wc.lpszClassName = class.as_ptr();
+            RegisterClassW(&wc);
+            let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let hwnd = CreateWindowExW(ex, class.as_ptr(), wide("Project MK overlay").as_ptr(), WS_POPUP, 0, 0, 1, 1, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null());
+            (!hwnd.is_null()).then_some(Overlay { hwnd, shown: false })
+        }
+    }
+    fn hide(&mut self) {
+        if self.shown {
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(self.hwnd, windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE) };
+            self.shown = false;
+        }
+    }
+    /// Shows `pm` (premultiplied RGBA) at screen pixel (x, y).
+    fn present(&mut self, pm: &Pixmap, x: i32, y: i32) {
+        use windows_sys::Win32::Foundation::{POINT, SIZE};
+        use windows_sys::Win32::Graphics::Gdi::*;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, UpdateLayeredWindow, SW_SHOWNOACTIVATE, ULW_ALPHA};
+        let (w, h) = (pm.width() as i32, pm.height() as i32);
+        unsafe {
+            let sdc = GetDC(std::ptr::null_mut());
+            let mdc = CreateCompatibleDC(sdc);
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = w;
+            bi.bmiHeader.biHeight = -h;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(mdc, &bi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            if !bmp.is_null() && !bits.is_null() {
+                let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+                for (d, s) in dst.chunks_exact_mut(4).zip(pm.data().chunks_exact(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = s[3];
+                }
+                let old = SelectObject(mdc, bmp);
+                let size = SIZE { cx: w, cy: h };
+                let (src, at) = (POINT { x: 0, y: 0 }, POINT { x, y });
+                let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: 1 };
+                UpdateLayeredWindow(self.hwnd, sdc, &at, &size, mdc, &src, 0, &blend, ULW_ALPHA);
+                SelectObject(mdc, old);
+                DeleteObject(bmp);
+                if !self.shown {
+                    ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                    self.shown = true;
+                }
+            }
+            DeleteDC(mdc);
+            ReleaseDC(std::ptr::null_mut(), sdc);
+        }
+    }
+}
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.hwnd) };
+    }
+}
+/// The overlay's lines under the gauges: what is worth knowing right now (kind 1 plain, 2 dim, 3 red).
+fn overlay_extra(mode: usize, ms: f32, st: &Status) -> Vec<(String, u8)> {
+    let p = &st.perf;
+    let mut out = Vec::new();
+    if mode >= 2 {
+        let bound = if p.prep > 10.0 && p.prep > p.gpu * 2.0 { "   CPU IS THE LIMIT" } else if p.gpu > 10.0 && p.gpu > p.prep * 2.0 { "   GPU IS THE LIMIT" } else { "" };
+        out.push((format!("{ms:.1} MS A FRAME{bound}"), 1));
+        if p.being_made > 0 {
+            out.push((format!("{} PIPELINES BEING MADE: EXPECT STUTTER", p.being_made), 3));
+        }
+        let fg = if p.fg_x >= 2 { format!("FRAME GEN {}X", p.fg_x) } else { "FRAME GEN OFF".into() };
+        let console = if p.console.is_empty() { String::new() } else { format!("   {}", p.console.to_uppercase().replace('-', " ")) };
+        out.push((format!("DLSS {}   {fg}{console}", p.dlss.to_uppercase()), 2));
+    }
+    if st.mem.nearly_full() || p.page_reads > 5000.0 {
+        out.push(("RAM FULL: PAGING TO DISK. SAVE AND RESTART".into(), 3));
+    }
+    if st.caps.iter().any(|c| c.0 == st.game_build && c.1.dlss && !c.1.dlss_files) {
+        out.push(("DLSS FILES MISSING: DLSS AND FRAME GEN ARE OFF".into(), 3));
+    }
+    out
+}
+/// The overlay: gauges on the left (DETAILED), the big FPS (with frame generation when it is on), the
+/// average and the last 60 seconds as a graph on the right, then only the lines that matter.
+fn overlay_pixmap(text: &mut Text, mode: usize, title: &str, st: &Status, vram_total: f32, hist: &std::collections::VecDeque<f32>, k: f32) -> Option<Pixmap> {
+    let p = &st.perf;
+    let (tf, tfg, tms) = title_fps(title);
+    let drawn = tf.unwrap_or(p.fps);
+    let shown = tfg.or((p.fg_x >= 2 && drawn > 0.0).then(|| drawn * p.fg_x as f32));
+    let big = shown.unwrap_or(drawn);
+    let vals: Vec<f32> = hist.iter().copied().filter(|v| *v > 0.0).collect();
+    let avg = if vals.is_empty() { big } else { vals.iter().sum::<f32>() / vals.len() as f32 };
+    let extra = overlay_extra(mode, tms.unwrap_or(p.ms), st);
+    let green = (96u8, 236u8, 124u8);
+    let detailed = mode >= 2;
+    let left_w: f32 = if detailed { 128.0 } else { 0.0 };
+    let gw = 210.0;
+    let top_h = 132.0;
+    let ex: Vec<(Rc<Shape>, u8)> = extra.iter().map(|(s, kind)| (text.shape(F::Bold, s, 11.0, 0.8), *kind)).collect();
+    let w = (left_w + gw + 24.0).max(ex.iter().map(|e| e.0.width + 28.0).fold(0.0, f32::max));
+    let h = top_h + if ex.is_empty() { 0.0 } else { ex.len() as f32 * 18.0 + 8.0 };
+    let mut pm = Pixmap::new((w * k).ceil() as u32, (h * k).ceil() as u32)?;
+    let ts = Transform::from_scale(k, k);
+    fill(&mut pm, rrect(0.0, 0.0, w, h, 8.0), &solid(c(165.0, 12, 10, 24)), ts);
+    stroke(&mut pm, rrect(0.5, 0.5, w - 1.0, h - 1.0, 8.0), 1.0, c(60.0, 255, 255, 255), ts);
+    // left: the gauges
+    if detailed {
+        let m = st.mem;
+        let ram = if m.ram > 0.0 { (m.ram - m.ram_free) / m.ram * 100.0 } else { 0.0 };
+        let vram = if vram_total > 0.0 { p.vram / vram_total * 100.0 } else { 0.0 };
+        let rows = [("CPU", p.cpu, 95.0), ("GPU", p.gpu_use, 101.0), ("RAM", ram, 90.0), ("VRAM", vram, 95.0)];
+        for (i, (label, v, warn)) in rows.iter().enumerate() {
+            let y = 34.0 + i as f32 * 26.0;
+            let l = text.shape(F::Bold, label, 13.0, 1.2);
+            draw_shape(&mut pm, &l, 16.0, y, &solid(c(215.0, 225, 222, 236)), ts);
+            let vs = text.shape(F::Heavy, &format!("{v:.0}%"), 14.0, 0.6);
+            let col = if *v >= *warn { c(255.0, 255, 120, 128) } else { c(255.0, green.0, green.1, green.2) };
+            draw_shape(&mut pm, &vs, left_w - 18.0 - vs.width, y, &solid(col), ts);
+        }
+        line(&mut pm, left_w, 16.0, left_w, top_h - 16.0, 1.0, c(50.0, 255, 255, 255), ts);
+    }
+    // right: the big FPS, the average, frame generation, and the graph
+    let x0 = left_w + 16.0;
+    let bs = text.shape(F::Heavy, &format!("{big:.0}"), 38.0, 0.6);
+    draw_shape(&mut pm, &bs, x0, 50.0, &solid(c(255.0, green.0, green.1, green.2)), ts);
+    let fl = text.shape(F::Bold, "FPS", 11.0, 1.6);
+    draw_shape(&mut pm, &fl, x0 + bs.width + 6.0, 50.0, &solid(c(220.0, green.0, green.1, green.2)), ts);
+    let sub = match shown {
+        Some(_) if p.fg_x >= 2 => format!("AVG {avg:.0}   FRAME GEN {}X: {drawn:.0} DRAWN", p.fg_x),
+        Some(_) => format!("AVG {avg:.0}   WITH FRAME GEN: {drawn:.0} DRAWN"),
+        None => format!("AVG FPS {avg:.0}"),
+    };
+    let ss = text.shape(F::Bold, &sub, 10.5, 1.0);
+    draw_shape(&mut pm, &ss, x0, 68.0, &solid(c(210.0, 205, 228, 210)), ts);
+    let (gx, gy, gwi, gh) = (x0, 78.0, gw - 16.0, 34.0);
+    let top = hist.iter().copied().fold(1.0f32, f32::max) * 1.1;
+    if hist.len() >= 2 {
+        let n = 120.0;
+        let step = gwi / (n - 1.0);
+        let start = gx + gwi - step * (hist.len() as f32 - 1.0);
+        let pt = |i: usize, v: f32| (start + step * i as f32, gy + gh - (v / top).clamp(0.0, 1.0) * gh);
+        let mut area = PathBuilder::new();
+        let mut lp = PathBuilder::new();
+        for (i, v) in hist.iter().enumerate() {
+            let (x, y) = pt(i, *v);
+            if i == 0 {
+                area.move_to(x, gy + gh);
+                area.line_to(x, y);
+                lp.move_to(x, y);
+            } else {
+                area.line_to(x, y);
+                lp.line_to(x, y);
+            }
+        }
+        area.line_to(gx + gwi, gy + gh);
+        area.close();
+        fill(&mut pm, area.finish(), &solid(c(45.0, green.0, green.1, green.2)), ts);
+        stroke(&mut pm, lp.finish(), 1.6, c(240.0, green.0, green.1, green.2), ts);
+    }
+    line(&mut pm, gx, gy + gh + 0.5, gx + gwi, gy + gh + 0.5, 1.0, c(60.0, 255, 255, 255), ts);
+    let ls = text.shape(F::Bold, "LAST 60 SECONDS", 8.5, 1.6);
+    draw_shape(&mut pm, &ls, gx, gy + gh + 14.0, &solid(c(150.0, 205, 228, 210)), ts);
+    // only what matters right now
+    let mut y = top_h + 8.0;
+    for (sh, kind) in &ex {
+        let col = match kind { 3 => c(255.0, 255, 130, 136), 2 => c(170.0, 196, 192, 214), _ => c(235.0, 236, 234, 246) };
+        draw_shape(&mut pm, sh, 16.0, y + 4.0, &solid(col), ts);
+        y += 18.0;
+    }
+    Some(pm)
+}
 /// The notification-area icon and the small hidden window that gets its clicks.
 struct Tray {
     hwnd: *mut c_void,
@@ -3802,8 +4465,9 @@ impl Tray {
             }
             TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
             {
-                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_F12};
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_F10, VK_F12};
                 RegisterHotKey(hwnd, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F12 as u32);
+                RegisterHotKey(hwnd, 2, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F10 as u32);
             }
             let n = GetSystemMetrics(SM_CXSMICON).clamp(16, 64) as u32;
             let png = make_icon(n, text).encode_png().ok()?;
@@ -3919,6 +4583,15 @@ struct App {
     /// result shown.
     row_states: HashMap<String, String>,
     last_dlss: String,
+    /// The overlay over the game, when it was last drawn, and the card's video memory (GB).
+    overlay: Option<Overlay>,
+    overlay_t: Instant,
+    vram_total: f32,
+    /// When the launcher last looked for a newer launcher release.
+    launcher_check: Instant,
+    /// the overlay's FPS over the last 60 s (two a second), and for which game process
+    fps_hist: std::collections::VecDeque<f32>,
+    hist_pid: u32,
 }
 
 impl App {
@@ -3955,6 +4628,71 @@ impl App {
         self.next = Instant::now();
         self.last_input = Instant::now();
     }
+    /// The overlay over the game: redrawn twice a second while the game is in front, hidden otherwise.
+    /// Returns whether a game runs with the overlay on (so the loop keeps waking for it).
+    fn overlay_tick(&mut self) -> bool {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic};
+        let mode = self.settings.g_saved.overlay;
+        let hwnd = GAME_HWND.load(Ordering::Relaxed);
+        let on = mode > 0 && hwnd != 0 && self.snapshot.is_none() && !OVERLAY_HIDDEN.load(Ordering::Relaxed);
+        if !on {
+            if let Some(o) = self.overlay.as_mut() {
+                o.hide();
+            }
+            return false;
+        }
+        if self.overlay_t.elapsed() < Duration::from_millis(480) {
+            return true;
+        }
+        self.overlay_t = Instant::now();
+        let st = self.status.lock().map(|s| s.clone()).unwrap_or_default();
+        // the last 60 s of FPS (shown with frame generation when it is on), new for every game; kept
+        // while you are in another window too
+        if self.hist_pid != st.perf.pid {
+            self.hist_pid = st.perf.pid;
+            self.fps_hist.clear();
+        }
+        let title = window_title(hwnd);
+        let (tf, tfg, _) = title_fps(&title);
+        let drawn = tf.unwrap_or(st.perf.fps);
+        let shown = tfg.unwrap_or(if st.perf.fg_x >= 2 { drawn * st.perf.fg_x as f32 } else { drawn });
+        self.fps_hist.push_back(shown);
+        while self.fps_hist.len() > 120 {
+            self.fps_hist.pop_front();
+        }
+        // shown only while the game is in front (not over other windows, not when it is minimized)
+        let front = unsafe { GetForegroundWindow() as usize == hwnd && IsIconic(hwnd as _) == 0 };
+        if !front {
+            if let Some(o) = self.overlay.as_mut() {
+                o.hide();
+            }
+            return true;
+        }
+        let Some(r) = self.r.as_mut() else { return true };
+        if self.overlay.is_none() {
+            self.overlay = Overlay::new();
+        }
+        // the game's screen scale (a 4K screen at 150 % gets a bigger overlay)
+        let k = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd as _) } as f32 / 96.0;
+        let k = if k > 0.5 { k } else { 1.0 };
+        let Some(pm) = overlay_pixmap(&mut r.text, mode, &title, &st, self.vram_total, &self.fps_hist, k) else { return true };
+        let mut pt = POINT { x: 0, y: 0 };
+        unsafe { ClientToScreen(hwnd as _, &mut pt) };
+        let pad = (12.0 * k) as i32;
+        if std::env::var_os("MK_OVERLAY_DEBUG").is_some() {
+            let line = format!("draw: overlay={} at {},{} size {}x{}\n", self.overlay.is_some(), pt.x + pad, pt.y + pad, pm.width(), pm.height());
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("mk-overlay.txt")) {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+        if let Some(o) = self.overlay.as_mut() {
+            o.present(&pm, pt.x + pad, pt.y + pad);
+        }
+        true
+    }
+
     /// What the tray icon asked for (open, quit, put the icon back after Explorer restarted).
     fn tray_events(&mut self, el: &ActiveEventLoop) {
         let ask = TRAY_ASK.swap(0, Ordering::Relaxed);
@@ -4070,27 +4808,26 @@ impl App {
                 }
             }
             "close_game" => {
-                // twice: the first press says what is lost (progress since the last save)
+                // one press: the game's own close (as its X), forced after 6 s if it hangs
                 if !st.any_game {
                     r.toast("NO GAME IS OPEN", t);
                 } else if r.close_armed > t {
-                    r.close_armed = 0.0;
-                    close_game();
-                    r.toast("CLOSING THE GAME", t);
+                    r.toast("ALREADY CLOSING THE GAME", t);
                 } else {
-                    r.close_armed = t + 4.0;
-                    r.toast(&if st.last_save.is_empty() { "PROGRESS SINCE YOUR LAST SAVE IS LOST. PRESS AGAIN TO CLOSE".to_string() } else { format!("LAST SAVE {}. LATER PROGRESS IS LOST. PRESS AGAIN TO CLOSE", st.last_save) }, t);
+                    r.close_armed = t + 10.0;
+                    close_game(false);
+                    r.toast("CLOSING THE GAME", t);
                 }
             }
-            "pa_yes" | "pa_no" | "pa_dim" => {
-                let name = self.settings.pre_ask.take();
-                if id == "pa_yes" {
-                    if let Some(next) = name.and_then(|n| elist.iter().position(|e| e.name == n)) {
-                        self.engine.store(next, Ordering::Relaxed);
-                        let _ = std::fs::write(engine_file(&work), elist[next].name);
-                        follow = Some("preload");
-                    }
-                }
+            "pre_tip" => follow = Some("preload"),
+            "pre_later" => {
+                // NOT NOW: the tip stays away for this build until it changes (an update or rebuild)
+                let stamp = st.caps.iter().find(|c| c.0 == eng.name).map(|c| c.1.exe.clone()).unwrap_or_default();
+                let p = mk_dir().join("preload-later.txt");
+                let mut text = std::fs::read_to_string(&p).unwrap_or_default();
+                text.push_str(&format!("{}|{stamp}\n", eng.name));
+                let _ = std::fs::write(&p, text);
+                r.toast("OK. PRELOAD IS STILL ON THE BUILD'S CARD", t);
             }
             _ if id.starts_with("pre_") || id.starts_with("dlss_") => {
                 let dl = id.starts_with("dlss_");
@@ -4311,7 +5048,7 @@ impl App {
                     unsafe { MessageBoxW(std::ptr::null_mut(), wide(&text).as_ptr(), wide("Project MK: page file").as_ptr(), MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND) };
                 });
             }
-            "set_tab_0" | "set_tab_1" => self.settings.tab = (id == "set_tab_1") as u8,
+            _ if id.starts_with("set_tab_") => self.settings.tab = id[8..].parse::<u8>().unwrap_or(0).min(2),
             "l_keep_10" | "l_keep_30" | "l_keep_0" => self.settings.l_draft.keep_runs = id[7..].parse().unwrap_or(10),
             "set_best" => {
                 let (g, why) = best_settings(&self.settings.gpu, vram_gb(), screen_px(), mem_now().ram, &self.settings.g_draft);
@@ -4374,6 +5111,16 @@ impl App {
                 self.settings.news_open = true;
             }
             "news_close" | "news_cancel" | "news_dim" => self.settings.news_open = false,
+            "patch" => {
+                self.settings.open = false;
+                self.settings.patch_lines = patch_notes(&work);
+                self.settings.patch_scroll = 0;
+                self.settings.patch_open = !self.settings.patch_open;
+            }
+            "patch_close" | "patch_close2" | "patch_dim" => self.settings.patch_open = false,
+            "patch_github" => {
+                let _ = std::process::Command::new("explorer").arg("https://github.com/MKonline08/project-mk-launcher/releases").spawn();
+            }
             "news_update" => {
                 self.settings.news_open = false;
                 follow = REPO_UP.get(self.settings.news_idx).copied();
@@ -4381,6 +5128,8 @@ impl App {
             _ if id.starts_with("g_fg_") => self.settings.g_draft.fg = id[5..].parse::<u32>().unwrap_or(0).min(self.settings.fg_max),
             _ if id.starts_with("g_res_") => self.settings.g_draft.res = id[6..].parse().unwrap_or(0),
             _ if id.starts_with("g_fps_") => self.settings.g_draft.fps = id[6..].parse().unwrap_or(3),
+            _ if id.starts_with("g_disp_") => self.settings.g_draft.display = id[7..].parse::<usize>().unwrap_or(0).min(1),
+            _ if id.starts_with("g_ov_") => self.settings.g_draft.overlay = id[5..].parse::<usize>().unwrap_or(0).min(2),
             _ => {}
         }
         if let Some(next) = follow {
@@ -4474,10 +5223,20 @@ impl App {
         for row in &st.repos {
             let was = self.row_states.insert(row.name.clone(), row.state.clone());
             let just_built = was.as_deref().is_some_and(|w| matches!(w, "BUILDING" | "UPDATING" | "ADDING")) && row.state == "OK" && row.note.contains("built");
-            if just_built && self.settings.pre_ask.is_none() {
+            if just_built {
+                // a build just added is the one you want to play: pick it
+                if row.note.contains("added") && !st.any_game {
+                    if let Some(i) = engines().iter().position(|e| e.name == row.name) {
+                        self.engine.store(i, Ordering::Relaxed);
+                        let _ = std::fs::write(engine_file(&self.work), &row.name);
+                    }
+                }
+                // a quiet note (the tip on HOME and the card say the rest), never a box in the way
                 let cp = st.caps.iter().find(|c| c.0 == row.name).map(|c| c.1.clone()).unwrap_or_default();
-                if !matches!(cp.preload.as_str(), "none" | "unknown" | "") && cp.pre != "ok" && !st.any_game {
-                    self.settings.pre_ask = Some(row.name.clone());
+                if !matches!(cp.preload.as_str(), "none" | "unknown" | "") && cp.pre != "ok" {
+                    r.toast(&format!("{} IS READY. PRELOAD IT FOR A QUICKER, SMOOTHER START", row.name), t);
+                } else {
+                    r.toast(&format!("{} IS READY", row.name), t);
                 }
             }
         }
@@ -4552,7 +5311,7 @@ impl App {
     /// (an open panel or the first-start box hides what is under it).
     fn nav_targets(&self) -> Vec<(&'static str, f32, f32, f32, f32)> {
         let Some(r) = self.r.as_ref() else { return Vec::new() };
-        let start = r.hits.iter().rposition(|h| matches!(h.id, "set_dim" | "news_dim" | "add_dim" | "gate_dim" | "m_dim" | "inst_dim" | "pa_dim")).map(|i| i + 1).unwrap_or(0);
+        let start = r.hits.iter().rposition(|h| matches!(h.id, "set_dim" | "news_dim" | "add_dim" | "gate_dim" | "m_dim" | "inst_dim" | "patch_dim")).map(|i| i + 1).unwrap_or(0);
         r.hits[start..]
             .iter()
             .filter(|h| h.on && !matches!(h.id, "min" | "close" | "set_panel" | "news_panel" | "add_panel" | "set_dim" | "news_dim" | "add_dim" | "m_panel" | "m_dim"))
@@ -4560,7 +5319,7 @@ impl App {
             .collect()
     }
     fn default_focus(targets: &[(&'static str, f32, f32, f32, f32)]) -> Option<&'static str> {
-        ["inst_go", "pa_yes", "game_pick", "add_paste", "play", "card_0", "repo_add", "set_tab_0", "m_backup", "news_update", "news_cancel"]
+        ["inst_go", "game_pick", "add_paste", "play", "card_0", "repo_add", "set_tab_0", "m_backup", "news_update", "news_cancel"]
             .iter()
             .find_map(|p| targets.iter().find(|h| h.0 == *p).map(|h| h.0))
             .or_else(|| targets.first().map(|h| h.0))
@@ -4662,8 +5421,8 @@ impl App {
         }
         if pressed & 0x2000 != 0 {
             // B: back out of whatever is open
-            if self.settings.pre_ask.is_some() {
-                self.settings.pre_ask = None;
+            if self.settings.patch_open {
+                self.settings.patch_open = false;
             } else if self.settings.add_open {
                 self.settings.add_open = false;
             } else if self.settings.manage_open {
@@ -4753,6 +5512,21 @@ impl ApplicationHandler for App {
             }
             WindowEvent::Focused(f) => self.focused = f,
             WindowEvent::Occluded(o) => self.occluded = o,
+            WindowEvent::MouseWheel { delta, .. } => {
+                // PATCH NOTES scrolls (a few lines a notch)
+                if self.settings.patch_open {
+                    let dy = match delta {
+                        winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                        winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
+                    };
+                    let max = self.settings.patch_lines.len().saturating_sub(6) as i32;
+                    self.settings.patch_scroll = (self.settings.patch_scroll as i32 - (dy * 3.0).round() as i32).clamp(0, max) as usize;
+                    self.last_input = Instant::now();
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let moved = (position.x as f32 - self.mouse.0).abs() + (position.y as f32 - self.mouse.1).abs() > 2.0;
                 if moved {
@@ -4842,6 +5616,12 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         self.tray_events(el);
+        let overlay = self.overlay_tick();
+        // a newer launcher: looked for every 15 minutes while it runs (and at every start)
+        if self.snapshot.is_none() && self.launcher_check.elapsed() > Duration::from_secs(900) {
+            self.launcher_check = Instant::now();
+            run_script(&self.work, "mk-repos.ps1", &["-CheckLauncher"], true);
+        }
         // Memory almost full while playing (the game's memory grows): a note by the clock, once a game.
         let (game, pre, full) = self.status.lock().map(|s| (s.any_game, s.pre, s.any_game && (s.mem.nearly_full() || s.problem.starts_with("OUT OF MEMORY")))).unwrap_or((false, false, false));
         if full && !self.mem_told {
@@ -4869,7 +5649,13 @@ impl ApplicationHandler for App {
                 }
             }
             if self.hidden {
-                el.set_control_flow(if self.game_wait.is_some() { ControlFlow::WaitUntil(Instant::now() + Duration::from_secs(2)) } else { ControlFlow::Wait });
+                el.set_control_flow(if overlay {
+                    ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(500))
+                } else if self.game_wait.is_some() || GAME_ON.load(Ordering::Relaxed) {
+                    ControlFlow::WaitUntil(Instant::now() + Duration::from_secs(2))
+                } else {
+                    ControlFlow::Wait
+                });
                 return;
             }
         }
@@ -4895,6 +5681,7 @@ impl ApplicationHandler for App {
                 || self.r.as_ref().is_some_and(|r| r.close_at > 0.0 || t - r.toast_t < 3.0)
                 || (set.anim - if set.open { 1.0 } else { 0.0 }).abs() > 0.004
                 || (set.news_anim - if set.news_open { 1.0 } else { 0.0 }).abs() > 0.004
+                || (set.patch_anim - if set.patch_open { 1.0 } else { 0.0 }).abs() > 0.004
                 || (set.manage_anim - if set.manage_open { 1.0 } else { 0.0 }).abs() > 0.004
                 || set.del_armed > t
                 || set.add_open
@@ -4904,16 +5691,20 @@ impl ApplicationHandler for App {
             let ms = if minimized || self.occluded {
                 250
             } else if !self.focused {
-                if game { 250 } else { 125 }
+                if game { 500 } else { 200 }
             } else if moving || recent {
                 16
             } else {
-                40
+                // nothing moving and no input: the sunset's slow drift needs no more than this
+                66
             };
             self.next = now + Duration::from_millis(ms);
         }
         // the controller is read every 16 ms while focused, whatever the frame rate
-        let wake = if self.focused { self.next.min(now + Duration::from_millis(16)) } else { self.next };
+        let mut wake = if self.focused { self.next.min(now + Duration::from_millis(16)) } else { self.next };
+        if overlay {
+            wake = wake.min(now + Duration::from_millis(500));
+        }
         el.set_control_flow(ControlFlow::WaitUntil(wake));
     }
 }
@@ -5010,7 +5801,7 @@ fn main() {
         need_game: !install_mode && (!game_folder_ok() || args.iter().any(|a| a == "--first-run")),
         tools_missing: missing_tools(&work),
         tools_busy: false,
-        tab: if args.iter().any(|a| a == "--launcher-tab") { 1 } else { 0 },
+        tab: if args.iter().any(|a| a == "--launcher-tab") { 1 } else if args.iter().any(|a| a == "--display-tab") { 2 } else { 0 },
         best_why: if snapshot.is_some() && args.iter().any(|a| a == "--best") { best_settings(&gpu_name(), vram_gb(), screen_px(), mem_now().ram, &load_game_settings()).1 } else { Vec::new() },
         manage_open: args.iter().any(|a| a == "--manage"),
         manage_anim: 0.0,
@@ -5022,7 +5813,10 @@ fn main() {
         install_mode,
         install_dir: if moved || has_builds(&root) { root.to_string_lossy().into_owned() } else { default_install_dir().to_string_lossy().into_owned() },
         home_builds: (moved || has_builds(&root)).then(|| root.to_string_lossy().into_owned()),
-        pre_ask: args.iter().position(|a| a == "--pre-ask").and_then(|i| args.get(i + 1)).cloned(),
+        patch_open: args.iter().any(|a| a == "--patch-notes"),
+        patch_anim: 0.0,
+        patch_scroll: 0,
+        patch_lines: if args.iter().any(|a| a == "--patch-notes") { patch_notes(&work) } else { Vec::new() },
         build_dlss: 0,
         inst_err: String::new(),
     };
@@ -5075,6 +5869,12 @@ fn main() {
         launch_after: None,
         row_states: HashMap::new(),
         last_dlss: String::new(),
+        overlay: None,
+        overlay_t: Instant::now(),
+        vram_total: vram_gb(),
+        launcher_check: Instant::now(),
+        fps_hist: std::collections::VecDeque::new(),
+        hist_pid: 0,
     };
     let _ = el.run_app(&mut app);
     // installed: start the installed launcher (it waits for this one to be gone)

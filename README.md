@@ -74,7 +74,7 @@ The launcher asks each build's own `victory.exe` what it can do, so new forks wo
 - whether it can preload, and with which commands (`preload`, or `shaders` and `warm`)
 - whether it uses DLSS
 
-Each card shows if the build is **preloaded**. After you install or update a build, the launcher offers to preload it.
+Each card shows if the build is **preloaded**. If a build can preload and hasn't, a small tip next to PLAY suggests it, because the game loads quicker and stutters much less. No pop-ups: **×** hides the tip until the build changes.
 
 </td>
 </tr>
@@ -88,10 +88,34 @@ NVIDIA's DLSS files are fetched once and shared by every build that supports DLS
 <td valign="top">
 
 ### ⏹️ Close a stuck game
-**CLOSE GAME** on HOME, on the build's card, or in the tray menu closes the game. You can also press **Ctrl+Shift+F12**, even when the game is frozen over everything.
-- It asks the game to close first, so it can finish a save.
-- If the game doesn't respond, it forces it closed and cleans up whatever is left running.
-- It shows when you last saved, and the run isn't counted as a crash.
+**CLOSE GAME** (one press) on HOME, on the build's card or in the tray menu closes the game. So does **Ctrl+Shift+F12**, even when the game is frozen over everything.
+- It closes the game the way its own X does, so it can finish a save.
+- If the game hangs, it's forced closed after a few seconds and anything left running is cleaned up.
+- If the game's own X or Alt+F4 gets stuck while closing, the launcher ends it after 10 seconds.
+- Closed runs aren't counted as crashes.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 📊 Performance overlay
+<img src="docs/overlay.png" width="100%" alt="Performance overlay">
+
+**SETTINGS > DISPLAY > OVERLAY** shows a clean overlay in the game's corner, the same on every build:
+- **FPS:** the big number, **with frame generation** when it's on, plus the average and a 60-second graph
+- **DETAILED** adds CPU, GPU, RAM and video memory %, frame time, and whether the CPU or GPU is the limit
+- **Warnings** appear only when they matter: RAM full or paging to disk, pipelines still being made, DLSS files missing
+
+**Ctrl+Shift+F10** hides or shows it in game. Every run also saves its numbers to `perf.csv`, so you can compare builds and settings.
+
+</td>
+<td valign="top">
+
+### 🖥️ Full screen on any build
+**SETTINGS > DISPLAY:** play in **a window** or **full screen** (borderless). The launcher sets each build's own full-screen switch, so it works whichever build you play.
+
+**PATCH NOTES** in the sidebar shows what changed in each version. The launcher checks for a new version every 15 minutes.
 
 </td>
 </tr>
@@ -208,6 +232,10 @@ The first run picks settings for your PC and preloads the shaders, so later runs
 
 Hit **BEST SETTINGS FOR THIS PC** and it fills them in for you, with the reasons. Nothing changes until you press **SAVE**.
 
+**DISPLAY:**
+- A window or full screen (on any build)
+- The performance overlay: off, FPS, or detailed
+
 **LAUNCHER:**
 - Hide to the tray, or close for real
 - How many run logs to keep
@@ -248,7 +276,7 @@ OneDrive would upload every build, about 10 GB each. Pick a folder outside it, f
 <details>
 <summary><b>The game froze (0 fps or a black screen)</b></summary>
 <br>
-Press <b>Ctrl+Shift+F12</b>, or use <b>CLOSE GAME</b> in the launcher or in the tray menu. It closes the game and cleans up what's left running, so the build can be updated right after.
+Press <b>Ctrl+Shift+F12</b>, or use <b>CLOSE GAME</b> in the launcher or in the tray menu. It closes the game and cleans up what's left running, so the build can be updated right after. If the game's own X gets stuck, the launcher ends it by itself after 10 seconds.
 </details>
 
 <details>

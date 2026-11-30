@@ -21,7 +21,7 @@
 # Never writes to the game folder. Game builds are built from source; the only exe downloaded is the launcher's own release.
 param([switch]$Check, [string]$Update = '', [string]$Build = '', [string]$Add = '', [switch]$AddFromClipboard, [switch]$PickGame, [switch]$Setup,
       [string]$SelfUpdate = '', [int]$WaitPid = 0, [string]$Saves = '', [string]$Do = '', [string]$Delete = '', [switch]$PickBuildsFolder,
-      [switch]$Caps, [switch]$GetDlss)
+      [switch]$Caps, [switch]$GetDlss, [switch]$CheckLauncher)
 $ErrorActionPreference = 'Continue'
 $work = $PSScriptRoot
 $config = Join-Path $work 'launcher-repos.txt'
@@ -75,6 +75,10 @@ function Get-LauncherRelease {
         # the launcher itself, not the setup (Project-MK-Setup.exe) that comes with it
         $asset = @($rel.assets | Where-Object { $_.name -eq 'Project-MK-Launcher.exe' }) + @($rel.assets | Where-Object { $_.name -like '*.exe' -and $_.name -notlike '*Setup*' }) | Select-Object -First 1
         if ($rel.tag_name -and $asset) { Write-Text $launcherFile "$($rel.tag_name)|$($asset.browser_download_url)" }
+        # the launcher's PATCH NOTES: the newest releases' notes, newest first ("## 1.6.0" then its lines)
+        $all = Invoke-RestMethod -Uri "https://api.github.com/repos/$launcherRepo/releases?per_page=10" -Headers @{ 'User-Agent' = 'project-mk-launcher' } -TimeoutSec 15
+        $notes = foreach ($r in $all) { if (-not $r.draft) { "## $($r.tag_name)"; "$($r.body)" } }
+        Write-Text (Join-Path $statusDir '_launcher-notes.txt') (($notes -join "`n") + "`n")
     } catch { }
 }
 
@@ -527,6 +531,7 @@ try {
         exit 0
     }
     if ($Caps) { Write-AllCaps; exit 0 }
+    if ($CheckLauncher) { Get-LauncherRelease; exit 0 }
     if ($GetDlss) {
         $dl = Join-Path $statusDir '_dlss.txt'
         Write-Text $dl "BUSY|getting NVIDIA's DLSS files|$PID"
