@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **You need your own game files.** Project MK does not include, download or share any game files. On first start you point it at your own copy of the game, which it only reads and never changes.
+
 <div align="center">
 
 <img src="docs/banner.png" alt="Project MK Launcher" width="100%">
@@ -86,9 +89,6 @@ Close it and it waits in the tray at **0% CPU**. Press PLAY and it gets out of t
 </td>
 </tr>
 </table>
-
-> [!IMPORTANT]
-> **You need your own copy of the game.** Project MK doesn't include, download or share any game files.
 
 <br>
 
