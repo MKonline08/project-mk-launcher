@@ -69,19 +69,48 @@ It reads your graphics card, screen and RAM, then picks DLSS, console mode and f
 </td>
 <td valign="top">
 
-### 🩺 Problems in plain words
-If the game crashes, it tells you why, for example *"out of memory"* or *"the graphics card stopped"*. It also warns you before the page file becomes a problem.
+### 🧩 Works with any build
+The launcher asks each build's own `victory.exe` what it can do, so new forks work too:
+- whether it can preload, and with which commands (`preload`, or `shaders` and `warm`)
+- whether it uses DLSS
+
+Each card shows if the build is **preloaded**. After you install or update a build, the launcher offers to preload it.
 
 </td>
 </tr>
 <tr>
 <td valign="top">
 
+### 🟢 DLSS for every build
+NVIDIA's DLSS files are fetched once and shared by every build that supports DLSS. They come from NVIDIA's own GitHub, and only files signed by NVIDIA are kept. If they're missing, the card says so and **GET DLSS** fixes it, so DLSS never turns off silently.
+
+</td>
+<td valign="top">
+
+### ⏹️ Close a stuck game
+**CLOSE GAME** on HOME, on the build's card, or in the tray menu closes the game. You can also press **Ctrl+Shift+F12**, even when the game is frozen over everything.
+- It asks the game to close first, so it can finish a save.
+- If the game doesn't respond, it forces it closed and cleans up whatever is left running.
+- It shows when you last saved, and the run isn't counted as a crash.
+
+</td>
+</tr>
+<tr>
+<td valign="top">
+
+### 🩺 Problems in plain words
+If the game crashes, it tells you why, for example *"out of memory"* or *"the graphics card stopped"*. It also warns you before the page file becomes a problem.
+
+</td>
+<td valign="top">
+
 ### 🔒 Hands off your game
 It **only reads** your game folder. It never changes, moves or uploads anything in it.
 
 </td>
-<td valign="top">
+</tr>
+<tr>
+<td colspan="2" valign="top" align="center">
 
 ### 🪶 Light as air
 Close it and it waits in the tray at **0% CPU**. Press PLAY and it gets out of the way until you're done.
@@ -214,6 +243,18 @@ Your page file is probably too small. HOME shows <b>PAGE FILE TOO SMALL</b> when
 <summary><b>"That folder is in OneDrive"</b></summary>
 <br>
 OneDrive would upload every build, about 10 GB each. Pick a folder outside it, for example <code>D:\Project MK</code>.
+</details>
+
+<details>
+<summary><b>The game froze (0 fps or a black screen)</b></summary>
+<br>
+Press <b>Ctrl+Shift+F12</b>, or use <b>CLOSE GAME</b> in the launcher or in the tray menu. It closes the game and cleans up what's left running, so the build can be updated right after.
+</details>
+
+<details>
+<summary><b>DLSS seems off in a build I added</b></summary>
+<br>
+The build's card says <b>DLSS FILES MISSING</b> when NVIDIA's files aren't on the PC. Press <b>GET DLSS</b> to download them once, about 70 MB, for every build. If SETTINGS says <i>"This build has no DLSS"</i>, that build doesn't support it.
 </details>
 
 <details>

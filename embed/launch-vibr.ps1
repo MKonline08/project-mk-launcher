@@ -181,7 +181,11 @@ try {
     }
     $expired = -not $p.HasExited
     if ($expired) { Stop-Process -Id $p.Id -Force; $p.WaitForExit() }
-    @{ exitCode = $p.ExitCode; expired = $expired; ended = (Get-Date -Format o) } | ConvertTo-Json | Set-Content (Join-Path $run 'result.json')
+    # CLOSE GAME in the launcher leaves a mark first: then this run was closed by the player, not a crash.
+    $closing = Join-Path $env:LOCALAPPDATA 'ProjectMK\closing-game.txt'
+    $byPlayer = (Test-Path -LiteralPath $closing) -and (Get-Item -LiteralPath $closing).LastWriteTime -gt $start
+    if (Test-Path -LiteralPath $closing) { Remove-Item -LiteralPath $closing -Force -ErrorAction SilentlyContinue }
+    @{ exitCode = $p.ExitCode; expired = $expired; closedByPlayer = $byPlayer; ended = (Get-Date -Format o) } | ConvertTo-Json | Set-Content (Join-Path $run 'result.json')
     "Game ended (expired=$expired, exit=$($p.ExitCode))."
 } finally {
     foreach ($l in $locks) { $l.Dispose() }

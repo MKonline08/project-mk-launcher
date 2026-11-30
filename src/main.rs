@@ -496,6 +496,10 @@ fn diagnose_text(log: &str, result: &str) -> String {
     if low.contains("device removed") || low.contains("0x887a0005") || low.contains("0x887a0006") || low.contains("0x887a0007") {
         return "THE GRAPHICS CARD STOPPED (DEVICE REMOVED OR HUNG)".into();
     }
+    // closed with CLOSE GAME: whatever the log says after that is not a problem of the build
+    if result.contains("\"closedByPlayer\":  true") || result.contains("\"closedByPlayer\": true") {
+        return String::new();
+    }
     if log.contains("unhandled exception") {
         return "THE GAME CRASHED".into();
     }
@@ -711,6 +715,116 @@ struct Status {
     delete_age: u64,
     /// Save backups per build (engine name, how many, newest as "29 Nov 19:55").
     backups: Vec<(String, usize, String)>,
+    /// What each build can do and whether it is preloaded (engine name, caps).
+    caps: Vec<(String, BuildCaps)>,
+    /// The newest line of the selected build's preload log while it preloads.
+    pre_line: String,
+    /// The build whose game is running (empty: none), and how long ago its last save was made.
+    game_build: String,
+    last_save: String,
+    /// GET DLSS FILES job: "BUSY|..." / "OK|..." / "FAILED|...", and how old it is (s).
+    dlss_job: String,
+    dlss_age: u64,
+}
+
+/// What a build can do (work\repo-status\<name>.caps.txt, from its own victory.exe and source) and
+/// where its preload stands (<build folder>\preload-state.txt, written by the launch script).
+#[derive(Clone, Default, Debug, PartialEq)]
+struct BuildCaps {
+    /// preload, shaders+warm, shaders, warm, none or unknown (not built / not looked at yet)
+    preload: String,
+    /// its source uses DLSS, and NVIDIA's files for it are on this PC
+    dlss: bool,
+    dlss_files: bool,
+    /// ok, stale (the build or the driver changed since), failed, no (never), none (can't)
+    pre: &'static str,
+    /// the preload's last line ("1431 of 1431 ..."), when it ran
+    summary: String,
+}
+fn read_caps(work: &FsPath, e: &Engine, driver: &str) -> BuildCaps {
+    let text = std::fs::read_to_string(work.join("repo-status").join(format!("{}.caps.txt", e.name))).unwrap_or_default();
+    let get = |k: &str| text.lines().find_map(|l| l.trim_start_matches('\u{feff}').strip_prefix(&format!("{k}="))).unwrap_or("").trim().to_string();
+    let mut c = BuildCaps { preload: get("preload"), dlss: get("dlss") == "1", dlss_files: !get("dlssdir").is_empty(), pre: "no", summary: String::new() };
+    if c.preload.is_empty() {
+        c.preload = "unknown".into();
+    }
+    let rd = runs_dir(work, e);
+    // a run folder with a preload log: preloaded before this launcher kept track (still counts)
+    let warmed = if e.name == VIBR.name {
+        std::fs::read_dir(work).map(|r| r.filter_map(|x| x.ok()).any(|x| x.file_name().to_string_lossy().starts_with("vibr-run-") && x.path().join("warm-shaders.log").exists())).unwrap_or(false)
+    } else {
+        std::fs::read_dir(&rd).map(|r| r.filter_map(|x| x.ok()).any(|x| x.path().join("warm-shaders.log").exists())).unwrap_or(false)
+    };
+    let state = rd.parent().filter(|_| e.runs.0.is_some()).map(|b| std::fs::read_to_string(b.join("preload-state.txt")).unwrap_or_default()).unwrap_or_default();
+    let f: Vec<&str> = state.trim_start_matches('\u{feff}').trim().split('|').collect();
+    if c.preload == "none" {
+        c.pre = "none";
+    } else if f.len() >= 4 && !f[0].is_empty() {
+        c.summary = f[3].trim().to_string();
+        let exe_now = get("exe");
+        let same_exe = exe_now.is_empty() || exe_now == "0" || exe_now == f[1].trim();
+        let same_driver = driver.is_empty() || f[2].trim().is_empty() || driver == f[2].trim();
+        c.pre = match f[0] {
+            "none" => "none",
+            "failed" => "failed",
+            _ if same_exe && same_driver => "ok",
+            _ => "stale",
+        };
+    } else if warmed {
+        c.pre = "ok";
+    }
+    c
+}
+/// "12 MIN AGO" for how long ago a build's newest save file was written (empty: no saves).
+fn last_save_ago(work: &FsPath, e: &Engine) -> String {
+    let user: String = std::env::var("USERNAME").unwrap_or_default().chars().map(|c| if c.is_alphanumeric() || "_.-".contains(c) { c } else { '_' }).collect();
+    let data = if e.name == VIBR.name { work.join("vibr-data") } else { runs_dir(work, e).parent().map(|b| b.join("data")).unwrap_or_default() };
+    let saves = data.join("users").join(if user.is_empty() { "default".to_string() } else { user }).join("7952987A").join("saves");
+    fn newest_in(d: &FsPath, depth: u32) -> Option<std::time::SystemTime> {
+        let mut best: Option<std::time::SystemTime> = None;
+        for x in std::fs::read_dir(d).ok()?.filter_map(|x| x.ok()) {
+            let m = x.metadata().ok()?;
+            let t = if m.is_dir() && depth > 0 { newest_in(&x.path(), depth - 1) } else { m.modified().ok() };
+            if t > best {
+                best = t;
+            }
+        }
+        best
+    }
+    match newest_in(&saves, 3).and_then(|t| t.elapsed().ok()).map(|d| d.as_secs()) {
+        Some(s) if s < 90 => "JUST NOW".into(),
+        Some(s) if s < 5400 => format!("{} MIN AGO", s / 60),
+        Some(s) if s < 172_800 => format!("{} H AGO", s / 3600),
+        Some(s) => format!("{} DAYS AGO", s / 86400),
+        None => String::new(),
+    }
+}
+/// For the tray (it has no Status): whether a game runs, and its last save.
+static GAME_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_SAVE: Mutex<String> = Mutex::new(String::new());
+/// CLOSE GAME: ask the game window to close (it can finish a save), force it after 8 s if it does not,
+/// then end what its launch script left running so nothing keeps the build folder locked. A mark file
+/// first, so the run is written down as closed by the player and not as a crash. Runs in the background.
+fn close_game() {
+    use std::os::windows::process::CommandExt;
+    let cmd = r#"
+$mark = Join-Path $env:LOCALAPPDATA 'ProjectMK\closing-game.txt'
+New-Item -ItemType Directory -Force (Split-Path $mark) | Out-Null
+Set-Content -LiteralPath $mark (Get-Date -Format o)
+$games = @(Get-CimInstance Win32_Process -Filter "Name='victory.exe'" | Where-Object { $_.CommandLine -match '\s(run|play)(\s|$)' })
+foreach ($g in $games) { $p = Get-Process -Id $g.ProcessId -ErrorAction SilentlyContinue; if ($p) { [void]$p.CloseMainWindow() } }
+$until = (Get-Date).AddSeconds(8)
+while ($games -and (Get-Process -Id $games.ProcessId -ErrorAction SilentlyContinue) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 300 }
+foreach ($g in $games) { Stop-Process -Id $g.ProcessId -Force -ErrorAction SilentlyContinue }
+# the launch scripts write how the run ended, then stop by themselves: give them a moment, then end what is left
+$scripts = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -match 'launch-(victorynvidia|vibr)\.ps1' -and $_.CommandLine -notmatch '\s-Warm(\s|$)' })
+$until = (Get-Date).AddSeconds(10)
+while ($scripts -and (Get-Process -Id $scripts.ProcessId -ErrorAction SilentlyContinue) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 300 }
+$all = @(Get-CimInstance Win32_Process)
+function Stop-Tree($id) { foreach ($k in $all | Where-Object ParentProcessId -eq $id) { Stop-Tree $k.ProcessId }; Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+foreach ($s in $scripts) { if (Get-Process -Id $s.ProcessId -ErrorAction SilentlyContinue) { Stop-Tree $s.ProcessId } }
+"#;
+    let _ = std::process::Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd]).creation_flags(0x0800_0000).spawn();
 }
 
 /// Parses a "victory_gpu::host: 8.6 fps, 116.0 ms/frame (...), 4023 draws/frame" line.
@@ -925,6 +1039,9 @@ fn status_thread(work: PathBuf, engine: Arc<AtomicUsize>, out: Arc<Mutex<Status>
             if p.name().to_string_lossy().eq_ignore_ascii_case("victory.exe") {
                 if p.cmd().iter().any(|a| a == "run" || a == "play") {
                     s.any_game = true; // some build's game is running (PLAY and updates wait)
+                    let path = p.exe().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+                    // which build it is (by its folder; the selected one if the path is hidden)
+                    s.game_build = list.iter().find(|e| !e.exe_dir.is_empty() && path.contains(e.exe_dir)).map(|e| e.name).unwrap_or(eng.name).to_string();
                 }
                 // Only the selected engine's victory.exe (by its folder; any if the path is hidden).
                 let path = p.exe().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -982,12 +1099,33 @@ fn status_thread(work: PathBuf, engine: Arc<AtomicUsize>, out: Arc<Mutex<Status>
                 s.problem = summarise(&mut lasts_cache, &run).1;
             }
         }
-        // VIctory-NVIDIA preload (launch-victorynvidia.ps1 -Warm): shown as running / done, no count.
+        // What every build can do and where its preload stands (any build: from its own victory.exe).
+        let driver = std::fs::read_to_string(work.join("repo-status").join("_driver.txt")).unwrap_or_default().trim_start_matches('\u{feff}').trim().to_string();
+        for e in list.iter().filter(|e| !e.play.0.is_empty()) {
+            s.caps.push((e.name.to_string(), read_caps(&work, e, &driver)));
+        }
+        // the other builds' preload (launch-victorynvidia.ps1 -Warm): running (with its newest line), done, ...
         if !is_vibr {
-            let warmed = std::fs::read_dir(&rdir)
-                .map(|rd| rd.filter_map(|e| e.ok()).any(|e| e.path().join("warm-shaders.log").exists()))
-                .unwrap_or(false);
-            s.pre_note = if s.pre { "RUNNING".into() } else if warmed { "DONE".into() } else { "NOT RUN".into() };
+            let c = s.caps.iter().find(|c| c.0 == eng.name).map(|c| c.1.clone()).unwrap_or_default();
+            s.pre_note = if s.pre {
+                "RUNNING".into()
+            } else {
+                match c.pre { "ok" => "DONE", "stale" => "AGAIN", "failed" => "FAILED", "none" => "CAN'T", _ => "NOT RUN" }.into()
+            };
+            if s.pre {
+                if let Some(run) = newest(&rdir, eng.runs.1, true) {
+                    s.pre_line = read_tail(&run.join("warm-shaders.log"), 4096).lines().rev().map(|l| strip_ansi(l).trim().to_string()).find(|l| !l.is_empty()).unwrap_or_default();
+                }
+            }
+        }
+        if !s.game_build.is_empty() {
+            if let Some(e) = list.iter().find(|e| e.name == s.game_build) {
+                s.last_save = last_save_ago(&work, e);
+            }
+        }
+        GAME_ON.store(s.any_game, Ordering::Relaxed);
+        if let Ok(mut l) = LAST_SAVE.lock() {
+            *l = s.last_save.clone();
         }
         let vibr = is_vibr.then(|| std::fs::read_dir(&work).ok()).flatten().and_then(|rd| {
             rd.filter_map(|e| e.ok())
@@ -1094,6 +1232,7 @@ fn status_thread(work: PathBuf, engine: Arc<AtomicUsize>, out: Arc<Mutex<Status>
         };
         (s.saves_msg, s.saves_age) = status_file("_saves.txt");
         (s.delete_msg, s.delete_age) = status_file("_delete.txt");
+        (s.dlss_job, s.dlss_age) = status_file("_dlss.txt");
         let broot = work.parent().map(|p| p.join("backups")).unwrap_or_default();
         let me = std::env::var("USERNAME").unwrap_or_default().chars().map(|c| if c.is_alphanumeric() || "_.-".contains(c) { c } else { '_' }).collect::<String>();
         for e in &list {
@@ -1363,6 +1502,10 @@ struct SettingsUi {
     inst_err: String,
     /// The launcher folder that already has your builds (a download run while one is set up).
     home_builds: Option<String>,
+    /// A build just installed or updated that is not preloaded: the PRELOAD IT NOW? box.
+    pre_ask: Option<String>,
+    /// The selected build and DLSS: 0 fine (or not known), 2 its source has no DLSS, 3 NVIDIA's files missing.
+    build_dlss: u8,
 }
 #[cfg(test)]
 mod tests {
@@ -1504,6 +1647,8 @@ struct Renderer {
     toast: String,
     toast_t: f32,
     close_at: f32,
+    /// CLOSE GAME was pressed once: a second press before this time closes the game.
+    close_armed: f32,
     /// Controller focus (ring drawn around it) and whether to show the button hints.
     focus: Option<&'static str>,
     pad_hint: bool,
@@ -1672,7 +1817,7 @@ impl Renderer {
 
         Renderer {
             pw, ph, ts, frame: Some(Pixmap::new(pw, ph).unwrap()), bg, overlay, text: Text::load(), lights, clouds, birds,
-            hov: HashMap::new(), hits: Vec::new(), shown: 0.0, toast: String::new(), toast_t: -10.0, close_at: 0.0,
+            hov: HashMap::new(), hits: Vec::new(), shown: 0.0, toast: String::new(), toast_t: -10.0, close_at: 0.0, close_armed: 0.0,
             focus: None, pad_hint: false, scene_cache: None, scene_t: -1.0,
         }
     }
@@ -1922,13 +2067,26 @@ impl Renderer {
         y += step;
         let (_, dl) = GDLSS[d.dlss];
         let inside = if d.series_x { String::new() } else { match GDLSS[d.dlss].0 { "performance" => "960 x 540 inside".into(), "balanced" => "1113 x 626 inside".into(), "quality" => "1280 x 720 inside".into(), _ => "game's own upscaler".into() } };
+        // the selected build: no DLSS in its source (greyed out), or NVIDIA's files missing (said so)
+        let no_dlss = set.build_dlss == 2;
+        let inside = match set.build_dlss { 2 => "This build has no DLSS".to_string(), 3 => "DLSS files missing: GET DLSS on BUILDS".to_string(), _ => inside };
         label(self, pm, "DLSS", y, &inside);
-        self.stepper(pm, ts, ix, y + 22.0, iw, "g_dlss_prev", "g_dlss_next", dl, true, hover, a);
+        self.stepper(pm, ts, ix, y + 22.0, iw, "g_dlss_prev", "g_dlss_next", if no_dlss { "NOT IN THIS BUILD" } else { dl }, !no_dlss, hover, a);
         y += step;
         // Frame generation: only cards that can run it get the choice
         let fgm = set.fg_max;
-        let fg_ok = fgm > 0 && GDLSS[d.dlss].0 != "off" && GDLSS[d.dlss].0 != "dlaa";
-        let fg_note = if fgm == 0 { "Needs an RTX 40 or newer".to_string() } else if !fg_ok { "Needs DLSS on (not DLAA)".to_string() } else { set.gpu.trim_start_matches("NVIDIA ").trim_start_matches("GeForce ").to_string() };
+        let fg_ok = fgm > 0 && GDLSS[d.dlss].0 != "off" && GDLSS[d.dlss].0 != "dlaa" && set.build_dlss == 0;
+        let fg_note = if fgm == 0 {
+            "Needs an RTX 40 or newer".to_string()
+        } else if no_dlss {
+            "This build has no DLSS".to_string()
+        } else if set.build_dlss == 3 {
+            "Needs NVIDIA's DLSS files".to_string()
+        } else if !fg_ok {
+            "Needs DLSS on (not DLAA)".to_string()
+        } else {
+            set.gpu.trim_start_matches("NVIDIA ").trim_start_matches("GeForce ").to_string()
+        };
         label(self, pm, "FRAME GENERATION", y, &fg_note);
         let fg_sel = |v: u32| if v == 0 { 0 } else { (v - 1) as usize };
         if fgm >= 4 {
@@ -2084,6 +2242,41 @@ impl Renderer {
         self.button_gold(pm, ts, "inst_go", px, py, pw, ph, "INSTALL", !dir.is_empty(), hover, 1.0);
     }
 
+    /// After a build is installed or updated: offer to preload it (with what that build can preload with).
+    fn pre_ask_gate(&mut self, pm: &mut Pixmap, t: f32, hover: Option<&'static str>, name: &str, kind: &str, ts: Transform) {
+        fill(pm, rect_path(0.0, 64.0, W, H - 64.0), &solid(c(200.0, 4, 3, 12)), ts);
+        self.hits.push(Hit { id: "pa_dim", x: 0.0, y: 64.0, w: W, h: H - 64.0, on: false });
+        let (bw, bh) = (600.0, 300.0);
+        let (bx, by) = ((W - bw) / 2.0, (H - bh) / 2.0 + 10.0);
+        fill(pm, rrect(bx, by, bw, bh, 6.0), &lin(0.0, by, 0.0, by + bh, &[(0.0, c(255.0, 20, 16, 38)), (1.0, c(255.0, 10, 8, 22))]), ts);
+        stroke(pm, rrect(bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, 6.0), 1.0, cg(160.0, GOLD), ts);
+        let head = self.text.shape(F::Heavy, "PRELOAD IT NOW?", 28.0, 1.6);
+        draw_shape(pm, &head, bx + (bw - head.width) / 2.0, by + 58.0, &solid(c(255.0, 255, 255, 255)), ts);
+        let nm = self.fit(F::Bold, name, 13.0, bw - 80.0);
+        draw_shape(pm, &nm, bx + (bw - nm.width) / 2.0, by + 86.0, &solid(cg(240.0, GOLD)), ts);
+        let how = match kind {
+            "preload" => "This build preloads its shaders and pipelines before you play.",
+            "shaders+warm" => "This build translates every shader, then makes the pipelines earlier runs used.",
+            "shaders" => "This build translates every shader ahead of time.",
+            _ => "This build makes its pipelines ahead of time.",
+        };
+        let lines = [how, "Without it the first start can stutter or go black while they are made.", "It takes about 5 to 10 minutes, once (and again after an update)."];
+        for (k, l) in lines.iter().enumerate() {
+            let s = self.fit(F::Ui, l, 13.5, bw - 60.0);
+            draw_shape(pm, &s, bx + (bw - s.width) / 2.0, by + 124.0 + k as f32 * 22.0, &solid(c(215.0, 196, 192, 214)), ts);
+        }
+        let pulse = 0.5 + 0.5 * (t * 2.6).sin();
+        let (pw, ph) = (220.0, 44.0);
+        let px = bx + bw / 2.0 - pw - 8.0;
+        let py = by + bh - 74.0;
+        for j in [2.0f32, 1.0] {
+            let g = j * (2.0 + 2.0 * pulse);
+            fill(pm, rrect(px - g, py - g, pw + 2.0 * g, ph + 2.0 * g, 3.0 + g), &solid(cg(18.0, GOLD)), ts);
+        }
+        self.button_gold(pm, ts, "pa_yes", px, py, pw, ph, "PRELOAD NOW", true, hover, 1.0);
+        self.button_ghost(pm, ts, "pa_no", bx + bw / 2.0 + 8.0, py, pw, ph, "LATER", true, hover, 1.0);
+    }
+
     /// First start: nothing works until the game folder is chosen.
     fn game_gate(&mut self, pm: &mut Pixmap, t: f32, hover: Option<&'static str>, ts: Transform) {
         fill(pm, rect_path(0.0, 64.0, W, H - 64.0), &solid(c(215.0, 4, 3, 12)), ts);
@@ -2129,6 +2322,17 @@ impl Renderer {
         let sh = self.text.shape(F::Bold, label, 11.5, 2.2);
         draw_shape(pm, &sh, x + (w - sh.width) / 2.0, y + h / 2.0 + 4.2, &solid(c(235.0 * a * k, 255, 255, 255)), ts);
         self.hits.push(Hit { id, x, y, w, h, on });
+    }
+
+    /// A red-edged button for something that cannot be undone (CLOSE GAME); pulses while armed.
+    fn button_danger(&mut self, pm: &mut Pixmap, ts: Transform, id: &'static str, x: f32, y: f32, w: f32, h: f32, label: &str, hover: Option<&'static str>, a: f32) {
+        let hv = self.hover_amount(id, hover == Some(id));
+        let armed = label != "CLOSE GAME";
+        fill(pm, rrect(x, y, w, h, 3.0), &solid(c((40.0 + 40.0 * hv + if armed { 110.0 } else { 0.0 }) * a, 255, 86, 96)), ts);
+        stroke(pm, rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 3.0), 1.0, c((150.0 + 100.0 * hv) * a, 255, 110, 120), ts);
+        let sh = self.text.shape(F::Bold, label, 11.5, 2.0);
+        draw_shape(pm, &sh, x + (w - sh.width) / 2.0, y + h / 2.0 + 4.2, &solid(c(245.0 * a, 255, 225, 228)), ts);
+        self.hits.push(Hit { id, x, y, w, h, on: true });
     }
 
     /// Controller button hints along the top, left of the window buttons.
@@ -2580,6 +2784,45 @@ impl Renderer {
                 line(pm, ax + 4.0, y + 54.0, ax, y + 58.0, 1.4, cg(230.0 * ka, GOLD), ts);
                 self.hits.push(Hit { id: NEWS[slot], x: lx - 6.0, y: y + 42.0, w: lk.width + 22.0, h: 24.0, on: true });
             }
+            // preload line: what this build can preload with, and whether it is done (click: preload it)
+            const PRE: [&str; 6] = ["pre_0", "pre_1", "pre_2", "pre_3", "pre_4", "pre_5"];
+            let caps = st.caps.iter().find(|c| c.0 == r.name).map(|c| c.1.clone());
+            let running_here = st.any_game && st.game_build == r.name;
+            if let Some(cp) = caps.as_ref().filter(|_| !busy) {
+                let preloading = st.pre && selected;
+                let (pdot, ptxt, click) = if preloading {
+                    (cg(255.0, GOLD), if st.pre_line.is_empty() { "PRELOADING...".to_string() } else { format!("PRELOADING:  {}", st.pre_line) }, false)
+                } else {
+                    match cp.pre {
+                        "ok" => (c(255.0, 70, 235, 140), if cp.summary.is_empty() { "PRELOADED".to_string() } else { format!("PRELOADED:  {}", cp.summary) }, false),
+                        "stale" => (cg(255.0, GOLD), "CHANGED SINCE ITS PRELOAD: PRELOAD AGAIN".to_string(), true),
+                        "failed" => (c(255.0, 255, 86, 96), "PRELOAD FAILED: CLICK TO TRY AGAIN".to_string(), true),
+                        "none" => (c(255.0, 120, 116, 140), "CAN'T PRELOAD: THE FIRST MINUTES STUTTER".to_string(), false),
+                        _ if cp.preload == "unknown" => (c(255.0, 120, 116, 140), String::new(), false),
+                        _ => (cg(255.0, GOLD), "NOT PRELOADED: CLICK TO PRELOAD (5 TO 10 MIN)".to_string(), true),
+                    }
+                };
+                if !ptxt.is_empty() {
+                    let click = click && !st.any_game && !st.pre;
+                    let hp = self.hover_amount(PRE[slot], click && hover == Some(PRE[slot]));
+                    let mut pd = pdot;
+                    pd.apply_opacity(ka * if preloading { 0.45 + 0.55 * (t * 5.0).sin().abs() } else { 1.0 });
+                    fill(pm, PathBuilder::from_circle(x + 24.0, y + 78.0, 3.0), &solid(pd), ts);
+                    let mut txt = ptxt;
+                    let mut ps = self.text.shape(F::Bold, &txt, 9.5, 1.2);
+                    while ps.width > cw - 60.0 && txt.chars().count() > 4 {
+                        txt = txt.chars().take(txt.chars().count() - 4).collect::<String>().trim_end_matches("...").to_string() + "...";
+                        ps = self.text.shape(F::Bold, &txt, 9.5, 1.2);
+                    }
+                    let pc = if click { cg((190.0 + 65.0 * hp) * ka, GOLD) } else { c(185.0 * ka, 210, 206, 226) };
+                    draw_shape(pm, &ps, x + 34.0, y + 81.5, &solid(pc), ts);
+                    if click {
+                        line(pm, x + 34.0, y + 84.5, x + 34.0 + ps.width * (0.25 + 0.75 * hp), y + 84.5, 1.0, cg(150.0 * ka, GOLD), ts);
+                        self.hits.push(Hit { id: PRE[slot], x: x + 18.0, y: y + 68.0, w: ps.width + 26.0, h: 18.0, on: true });
+                    }
+                }
+            }
+            let dlss_missing = caps.as_ref().is_some_and(|cp| cp.dlss && !cp.dlss_files && cp.preload != "unknown");
             // second line: what is going on, a problem, or the build's last run
             let last = st.lasts.iter().find(|(n, _)| *n == r.name).map(|(_, s)| s.clone()).unwrap_or_default();
             // compact last run: "14.2 FPS IN WORLD  /  3M 35S"
@@ -2592,8 +2835,19 @@ impl Renderer {
                 None => "NOT PLAYED YET".to_string(),
             } + if last.contains("CRASHED") { "  /  CRASHED" } else { "" };
             let diag = st.diags.iter().find(|d| d.0 == r.name).map(|d| d.1.clone());
-            let mut note = if busy || r.state == "FAILED" { r.note.clone() } else if let Some(d) = &diag { format!("LAST RUN: {}", d.split(" (").next().unwrap_or(d).split(": ").next().unwrap_or(d)) } else { short };
-            let red = r.state == "FAILED" || (!busy && diag.is_some());
+            let dlss_busy = st.dlss_job.starts_with("BUSY") && st.dlss_age < 600;
+            let mut note = if busy || r.state == "FAILED" {
+                r.note.clone()
+            } else if running_here {
+                if st.last_save.is_empty() { "PLAYING NOW".to_string() } else { format!("PLAYING  /  SAVED {}", st.last_save) }
+            } else if dlss_missing {
+                if dlss_busy { "GETTING NVIDIA'S DLSS FILES...".to_string() } else { "DLSS FILES MISSING: DLSS IS OFF".to_string() }
+            } else if let Some(d) = &diag {
+                format!("LAST RUN: {}", d.split(" (").next().unwrap_or(d).split(": ").next().unwrap_or(d))
+            } else {
+                short
+            };
+            let red = r.state == "FAILED" || (!busy && !running_here && (diag.is_some() || (dlss_missing && !dlss_busy)));
             let room = if busy { cw - 40.0 } else { cw - 40.0 - 116.0 };
             let mut ns = self.text.shape(F::Ui, &note, 12.0, 0.1);
             while ns.width > room && note.chars().count() > 4 {
@@ -2609,8 +2863,14 @@ impl Renderer {
             } else {
                 let can = !any_busy && !st.any_game;
                 let (bx, by, bw, bh) = (x + cw - 116.0, y + ch - 42.0, 100.0, 28.0);
-                if r.state == "NEW" {
+                const DL: [&str; 6] = ["dlss_0", "dlss_1", "dlss_2", "dlss_3", "dlss_4", "dlss_5"];
+                if running_here {
+                    let armed = self.close_armed > t;
+                    self.button_danger(pm, ts, "close_game", bx, by, bw, bh, if armed { "SURE?" } else { "CLOSE GAME" }, hover, ka);
+                } else if r.state == "NEW" {
                     self.button_gold(pm, ts, UP[slot], bx, by, bw, bh, "UPDATE", can, hover, ka);
+                } else if dlss_missing {
+                    self.button_gold(pm, ts, DL[slot], bx, by, bw, bh, "GET DLSS", !dlss_busy, hover, ka);
                 } else {
                     self.button_ghost(pm, ts, UP[slot], bx, by, bw, bh, "REBUILD", can && !r.state.is_empty(), hover, ka);
                 }
@@ -2820,6 +3080,23 @@ impl Renderer {
         self.hits.push(Hit { id: "play", x, y, w, h, on: ready });
         // page file too small for this RAM: the game can run out of memory and go black
         let mut ux = x0 + 350.0;
+        // a game is open: close it from here (even a frozen one)
+        if st.any_game {
+            let armed = self.close_armed > t;
+            self.button_danger(pm, ts, "close_game", ux, y + 8.0, 170.0, 46.0, if armed { "CLICK AGAIN" } else { "CLOSE GAME" }, hover, pa);
+            let note = if armed {
+                if st.last_save.is_empty() { "Unsaved progress will be lost".to_string() } else { format!("Unsaved progress is lost. Last save {}", st.last_save.to_lowercase()) }
+            } else if st.last_save.is_empty() {
+                String::new()
+            } else {
+                format!("Last save {}", st.last_save.to_lowercase())
+            };
+            if !note.is_empty() {
+                let ns = self.text.shape(F::Ui, &note, 12.0, 0.1);
+                draw_shape(pm, &ns, ux + 184.0, y + 36.0, &solid(if armed { c(235.0 * pa, 255, 160, 166) } else { c(190.0 * pa, 196, 192, 214) }), ts);
+            }
+            ux += 450.0;
+        }
         if st.mem.page_small() {
             let hp = self.hover_amount("pagefile", hover == Some("pagefile"));
             fill(pm, rrect(ux, y + 8.0, 250.0, 46.0, 6.0), &solid(c((34.0 + 30.0 * hp) * pa, 255, 86, 96)), ts);
@@ -2999,6 +3276,9 @@ impl Renderer {
             self.install_gate(pm, t, hover, set, ts);
         } else if set.need_game {
             self.game_gate(pm, t, hover, ts);
+        } else if let Some(name) = set.pre_ask.clone() {
+            let kind = st.caps.iter().find(|c| c.0 == name).map(|c| c.1.preload.clone()).unwrap_or_default();
+            self.pre_ask_gate(pm, t, hover, &name, &kind, ts);
         }
 
         // ---- toast
@@ -3447,6 +3727,9 @@ unsafe extern "system" fn tray_proc(h: *mut c_void, m: u32, w: usize, l: isize) 
             WM_RBUTTONUP | WM_CONTEXTMENU => {
                 let menu = CreatePopupMenu();
                 AppendMenuW(menu, MF_STRING, 1, wide("Open Project MK").as_ptr());
+                if GAME_ON.load(Ordering::Relaxed) {
+                    AppendMenuW(menu, MF_STRING, 3, wide("Close the game\tCtrl+Shift+F12").as_ptr());
+                }
                 AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
                 AppendMenuW(menu, MF_STRING, 2, wide("Quit").as_ptr());
                 let mut pt = POINT { x: 0, y: 0 };
@@ -3459,6 +3742,14 @@ unsafe extern "system" fn tray_proc(h: *mut c_void, m: u32, w: usize, l: isize) 
                 match cmd {
                     1 => tray_ask(1),
                     2 => tray_ask(2),
+                    3 => {
+                        let ago = LAST_SAVE.lock().map(|s| s.to_lowercase()).unwrap_or_default();
+                        let msg = if ago.is_empty() { "Close the game?\n\nProgress since your last save will be lost.".to_string() } else { format!("Close the game?\n\nProgress since your last save ({ago}) will be lost.") };
+                        if MessageBoxW(h, wide(&msg).as_ptr(), wide("Project MK").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND) == IDYES {
+                            close_game();
+                            tray_ask(1);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -3468,6 +3759,15 @@ unsafe extern "system" fn tray_proc(h: *mut c_void, m: u32, w: usize, l: isize) 
     }
     if m == WM_SHOW_ME {
         tray_ask(1);
+        return 0;
+    }
+    // Ctrl+Shift+F12: close the game even when its window is frozen over everything (no question:
+    // a frozen game cannot show one, and the keys are hard to press by accident)
+    if m == WM_HOTKEY {
+        if GAME_ON.load(Ordering::Relaxed) {
+            close_game();
+            tray_ask(1);
+        }
         return 0;
     }
     let tc = TASKBAR_CREATED.load(Ordering::Relaxed);
@@ -3501,6 +3801,10 @@ impl Tray {
                 return None;
             }
             TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
+            {
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_F12};
+                RegisterHotKey(hwnd, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F12 as u32);
+            }
             let n = GetSystemMetrics(SM_CXSMICON).clamp(16, 64) as u32;
             let png = make_icon(n, text).encode_png().ok()?;
             let icon = CreateIconFromResourceEx(png.as_ptr(), png.len() as u32, 1, 0x0003_0000, n as i32, n as i32, LR_DEFAULTCOLOR);
@@ -3611,6 +3915,10 @@ struct App {
     /// Install screen: its folder picker while open; the installed exe to start once this one has closed.
     inst_pick: Option<std::process::Child>,
     launch_after: Option<PathBuf>,
+    /// Each build's last seen state (to notice one that just finished building), the last GET DLSS
+    /// result shown.
+    row_states: HashMap<String, String>,
+    last_dlss: String,
 }
 
 impl App {
@@ -3759,6 +4067,46 @@ impl App {
                 if t - self.last_check > 120.0 && !busy {
                     self.last_check = t;
                     run_script(&work, "mk-repos.ps1", &["-Check"], true);
+                }
+            }
+            "close_game" => {
+                // twice: the first press says what is lost (progress since the last save)
+                if !st.any_game {
+                    r.toast("NO GAME IS OPEN", t);
+                } else if r.close_armed > t {
+                    r.close_armed = 0.0;
+                    close_game();
+                    r.toast("CLOSING THE GAME", t);
+                } else {
+                    r.close_armed = t + 4.0;
+                    r.toast(&if st.last_save.is_empty() { "PROGRESS SINCE YOUR LAST SAVE IS LOST. PRESS AGAIN TO CLOSE".to_string() } else { format!("LAST SAVE {}. LATER PROGRESS IS LOST. PRESS AGAIN TO CLOSE", st.last_save) }, t);
+                }
+            }
+            "pa_yes" | "pa_no" | "pa_dim" => {
+                let name = self.settings.pre_ask.take();
+                if id == "pa_yes" {
+                    if let Some(next) = name.and_then(|n| elist.iter().position(|e| e.name == n)) {
+                        self.engine.store(next, Ordering::Relaxed);
+                        let _ = std::fs::write(engine_file(&work), elist[next].name);
+                        follow = Some("preload");
+                    }
+                }
+            }
+            _ if id.starts_with("pre_") || id.starts_with("dlss_") => {
+                let dl = id.starts_with("dlss_");
+                let i: usize = id[if dl { 5 } else { 4 }..].parse().unwrap_or(99);
+                let name = st.repos.get(i).map(|x| x.name.clone()).unwrap_or_default();
+                if dl {
+                    // NVIDIA's DLSS files, once, shared by every build
+                    let _ = std::fs::write(work.join("repo-status").join("_dlss.txt"), "BUSY|starting|");
+                    self.status.lock().unwrap().dlss_job = "BUSY|starting|".into();
+                    run_script(&work, "mk-repos.ps1", &["-GetDlss"], true);
+                    r.toast("GETTING NVIDIA'S DLSS FILES (ABOUT 70 MB)", t);
+                } else if let Some(next) = elist.iter().position(|e| e.name == name) {
+                    // preload that build: pick it, then PRELOAD
+                    self.engine.store(next, Ordering::Relaxed);
+                    let _ = std::fs::write(engine_file(&work), elist[next].name);
+                    follow = Some("preload");
                 }
             }
             _ if id.starts_with("card_") => {
@@ -4122,6 +4470,33 @@ impl App {
         if let Some(note) = self.start_note.take() {
             r.toast(&note, t);
         }
+        // A build that just finished installing or updating, can preload and is not preloaded: offer it.
+        for row in &st.repos {
+            let was = self.row_states.insert(row.name.clone(), row.state.clone());
+            let just_built = was.as_deref().is_some_and(|w| matches!(w, "BUILDING" | "UPDATING" | "ADDING")) && row.state == "OK" && row.note.contains("built");
+            if just_built && self.settings.pre_ask.is_none() {
+                let cp = st.caps.iter().find(|c| c.0 == row.name).map(|c| c.1.clone()).unwrap_or_default();
+                if !matches!(cp.preload.as_str(), "none" | "unknown" | "") && cp.pre != "ok" && !st.any_game {
+                    self.settings.pre_ask = Some(row.name.clone());
+                }
+            }
+        }
+        // the end of GET DLSS, once
+        if st.dlss_age < 30 && st.dlss_job != self.last_dlss && !st.dlss_job.starts_with("BUSY") && !st.dlss_job.is_empty() {
+            if !self.last_dlss.is_empty() {
+                r.toast(if st.dlss_job.starts_with("OK") { "DLSS FILES READY FOR EVERY BUILD" } else { "COULD NOT GET THE DLSS FILES (SEE BUILDS)" }, t);
+            }
+            self.last_dlss = st.dlss_job.clone();
+        } else if self.last_dlss.is_empty() {
+            self.last_dlss = st.dlss_job.clone();
+        }
+        // SETTINGS greys out DLSS for a build that has none, and says when NVIDIA's files are missing
+        let ename = engines().get(ei).map(|e| e.name).unwrap_or("");
+        self.settings.build_dlss = match st.caps.iter().find(|c| c.0 == ename).map(|c| &c.1) {
+            Some(c) if c.preload != "unknown" && !c.dlss => 2,
+            Some(c) if c.dlss && !c.dlss_files => 3,
+            _ => 0,
+        };
         // Controller: the focused control looks hovered, and the ring follows it.
         r.focus = if self.pad_mode { self.focus } else { None };
         r.pad_hint = self.pad_mode && (self.pad_idx.is_some() || self.snapshot.is_some());
@@ -4177,7 +4552,7 @@ impl App {
     /// (an open panel or the first-start box hides what is under it).
     fn nav_targets(&self) -> Vec<(&'static str, f32, f32, f32, f32)> {
         let Some(r) = self.r.as_ref() else { return Vec::new() };
-        let start = r.hits.iter().rposition(|h| matches!(h.id, "set_dim" | "news_dim" | "add_dim" | "gate_dim" | "m_dim" | "inst_dim")).map(|i| i + 1).unwrap_or(0);
+        let start = r.hits.iter().rposition(|h| matches!(h.id, "set_dim" | "news_dim" | "add_dim" | "gate_dim" | "m_dim" | "inst_dim" | "pa_dim")).map(|i| i + 1).unwrap_or(0);
         r.hits[start..]
             .iter()
             .filter(|h| h.on && !matches!(h.id, "min" | "close" | "set_panel" | "news_panel" | "add_panel" | "set_dim" | "news_dim" | "add_dim" | "m_panel" | "m_dim"))
@@ -4185,7 +4560,7 @@ impl App {
             .collect()
     }
     fn default_focus(targets: &[(&'static str, f32, f32, f32, f32)]) -> Option<&'static str> {
-        ["inst_go", "game_pick", "add_paste", "play", "card_0", "repo_add", "set_tab_0", "m_backup", "news_update", "news_cancel"]
+        ["inst_go", "pa_yes", "game_pick", "add_paste", "play", "card_0", "repo_add", "set_tab_0", "m_backup", "news_update", "news_cancel"]
             .iter()
             .find_map(|p| targets.iter().find(|h| h.0 == *p).map(|h| h.0))
             .or_else(|| targets.first().map(|h| h.0))
@@ -4287,7 +4662,9 @@ impl App {
         }
         if pressed & 0x2000 != 0 {
             // B: back out of whatever is open
-            if self.settings.add_open {
+            if self.settings.pre_ask.is_some() {
+                self.settings.pre_ask = None;
+            } else if self.settings.add_open {
                 self.settings.add_open = false;
             } else if self.settings.manage_open {
                 self.settings.manage_open = false;
@@ -4648,6 +5025,8 @@ fn main() {
         install_mode,
         install_dir: if moved || has_builds(&root) { root.to_string_lossy().into_owned() } else { default_install_dir().to_string_lossy().into_owned() },
         home_builds: (moved || has_builds(&root)).then(|| root.to_string_lossy().into_owned()),
+        pre_ask: args.iter().position(|a| a == "--pre-ask").and_then(|i| args.get(i + 1)).cloned(),
+        build_dlss: 0,
         inst_err: String::new(),
     };
     // Look for updates once at every start (fetch only; nothing is changed until UPDATE is pressed).
@@ -4697,6 +5076,8 @@ fn main() {
         start_note: moved.then(|| "USING YOUR BUILDS FROM THE LAST FOLDER THE LAUNCHER RAN IN".to_string()),
         inst_pick: None,
         launch_after: None,
+        row_states: HashMap::new(),
+        last_dlss: String::new(),
     };
     let _ = el.run_app(&mut app);
     // installed: start the installed launcher (it waits for this one to be gone)

@@ -119,8 +119,27 @@ try {
         VICTORY_SLOT_EVICT = '1'; VICTORY_ALLOCATOR_TRIM = '1'; VICTORY_BUDGET_PACK = '1'
         RUST_LOG = 'info'
     }
-    $sl = Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'
-    if ($Dlss -ne 'off' -and (Test-Path (Join-Path $sl 'sl.interposer.dll'))) {
+    # NVIDIA's DLSS files: the build's own, else the launcher's shared copy (<root>\nvidia-sdk, from -GetDlss),
+    # else any other build's. Any build whose source reads VICTORY_STREAMLINE_DIR uses them.
+    $roots = @()
+    $homeFile = Join-Path $env:LOCALAPPDATA 'ProjectMK\launcher-home.txt'
+    if (Test-Path $homeFile) { $roots += (Get-Content $homeFile -Raw).Trim().TrimStart([char]0xFEFF) }
+    $inst = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ProjectMKLauncher' -ErrorAction SilentlyContinue).InstallLocation
+    if ($inst) { $roots += $inst }
+    if ((Split-Path $PSScriptRoot -Leaf) -eq 'work') { $roots += Split-Path $PSScriptRoot -Parent }
+    $slTry = @((Join-Path $repo 'nvidia-sdk\Streamline\bin\x64'), (Join-Path $base 'nvidia-sdk\Streamline\bin\x64'))
+    foreach ($rt in ($roots | Where-Object { $_ } | Select-Object -Unique)) {
+        $slTry += Join-Path $rt 'nvidia-sdk\Streamline\bin\x64'
+        $rows = Join-Path $rt 'work\launcher-repos.txt'
+        if (Test-Path -LiteralPath $rows) { foreach ($l in Get-Content -LiteralPath $rows) { $f = $l.Split('|'); if ($f.Count -ge 4 -and -not $l.StartsWith('#')) { $slTry += Join-Path $f[1] 'nvidia-sdk\Streamline\bin\x64' } } }
+    }
+    $sl = $slTry | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'sl.interposer.dll') } | Select-Object -First 1
+    if ($Dlss -ne 'off' -and -not $sl) {
+        # never quietly: the launcher's build card shows DLSS FILES MISSING with a button to get them
+        "DLSS $Dlss was chosen, but NVIDIA's DLSS files were not found: running without DLSS. Get them with FETCH on the build's card."
+        Set-Content -LiteralPath (Join-Path $run 'dlss-missing.txt') "DLSS $Dlss chosen; looked in: $($slTry -join '; ')"
+    }
+    if ($Dlss -ne 'off' -and $sl) {
         $settings.VICTORY_DLSS = '1'; $settings.VICTORY_DLSS_MODE = $Dlss; $settings.VICTORY_STREAMLINE_DIR = $sl
         "DLSS $Dlss on."
         # Frame generation (as play.rs settings()): DLSS frame generation needs an RTX 40 or newer, and
@@ -174,14 +193,63 @@ try {
     foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
     $settings | ConvertTo-Json | Set-Content (Join-Path $run 'settings.json')
     if ($Warm -or $preloadAsked) {
-        "Preloading shaders from the game folder (read only) ..."
+        # Any build: what it can preload with is asked from its own victory.exe (--help), not assumed.
+        #   preload          -> `preload <game folder>` (shaders and pipelines)
+        #   shaders (+ warm) -> `shaders <game folder>`, then `warm` (pipelines earlier runs wrote down)
+        #   none             -> nothing to do: shaders are made while playing
         $ErrorActionPreference = 'Continue'
+        $cmds = @(& $victory --help 2>&1 | ForEach-Object { if ("$_" -match '^\s{2}([a-z][a-z0-9-]*)\s{2,}') { $Matches[1] } })
+        $kind = if ('preload' -in $cmds) { 'preload' } elseif ('shaders' -in $cmds) { if ('warm' -in $cmds) { 'shaders+warm' } else { 'shaders' } } elseif ('warm' -in $cmds) { 'warm' } else { 'none' }
+        $wlog = Join-Path $run 'warm-shaders.log'
+        $ok = $true
         Push-Location $repo
-        try { & $victory preload $source 2>&1 | ForEach-Object { "$_" } | Tee-Object (Join-Path $run 'warm-shaders.log') | Select-Object -Last 5 }
-        finally { Pop-Location }
-        "Preload done at $(Get-Date -Format T)."
+        try {
+            switch ($kind) {
+                'preload' {
+                    "Preloading shaders and pipelines from the game folder (read only) ..."
+                    & $victory preload $source 2>&1 | ForEach-Object { "$_" } | Tee-Object $wlog | Select-Object -Last 5
+                    $ok = $LASTEXITCODE -eq 0
+                }
+                'none' {
+                    $msg = "This build has no preload command: its shaders are made while you play, so the first minutes stutter."
+                    $msg; Set-Content -LiteralPath $wlog $msg
+                }
+                default {
+                    if ($kind -like 'shaders*') {
+                        "Translating every shader into the cache (read only) ..."
+                        & $victory shaders $source 2>&1 | ForEach-Object { "$_" } | Tee-Object $wlog | Select-Object -Last 5
+                        $ok = $LASTEXITCODE -eq 0
+                    }
+                    if ($kind -like '*warm') {
+                        # Only the pipelines earlier runs drew with (as `preload` does by default), when the build
+                        # can (`warm --used`) and runs have written that list; every pipeline ever seen can be 80,000+.
+                        $warmHelp = (& $victory warm --help 2>&1 | ForEach-Object { "$_" }) -join "`n"
+                        $list = Get-ChildItem -LiteralPath (Join-Path $base 'data\cache') -Recurse -Depth 2 -Filter 'early-pipelines.txt' -ErrorAction SilentlyContinue | Select-Object -First 1
+                        if ($warmHelp -match '--used' -and $list) {
+                            "Making the pipelines earlier runs drew with ..."
+                            & $victory warm --used 2>&1 | ForEach-Object { "$_" } | Tee-Object $wlog -Append | Select-Object -Last 5
+                            $ok = $ok -and $LASTEXITCODE -eq 0
+                        } elseif ($warmHelp -match '--used') {
+                            "No run has written down its pipelines yet: they are made after your first play (preload again then)."
+                        } else {
+                            "Making the pipelines earlier runs wrote down ..."
+                            & $victory warm 2>&1 | ForEach-Object { "$_" } | Tee-Object $wlog -Append | Select-Object -Last 5
+                            $ok = $ok -and $LASTEXITCODE -eq 0
+                        }
+                    }
+                }
+            }
+        } finally { Pop-Location }
+        # For the launcher's build card: done or failed, for which exe and driver (either changing means preload again).
+        $sum = (Get-Content -LiteralPath $wlog -ErrorAction SilentlyContinue | Where-Object { "$_".Trim() -match '\d' } | Select-Object -Last 1)
+        $sum = (("$sum" -replace '\x1b\[[0-9;]*[A-Za-z]', '' -replace '[|\r\n]', ' ') -split ' \(|; ')[0].Trim()
+        if ($sum.Length -gt 90) { $sum = $sum.Substring(0, 90) }
+        $driver = (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Sort-Object { $_.Name -notmatch 'NVIDIA' } | Select-Object -First 1).DriverVersion
+        $state = if ($kind -eq 'none') { 'none' } elseif ($ok) { 'ok' } else { 'failed' }
+        Set-Content -LiteralPath (Join-Path $base 'preload-state.txt') "$state|$((Get-Item -LiteralPath $victory).LastWriteTimeUtc.Ticks)|$driver|$sum|$(Get-Date -Format o)|$kind"
+        "Preload $(if ($state -eq 'failed') { 'FAILED' } else { 'done' }) at $(Get-Date -Format T)."
         if (-not $preloadAsked) { return }
-        "Preload was asked from the F1 menu: starting the game now."
+        "Now starting the game."
     }
     $p = Start-Process -FilePath $victory -WorkingDirectory $repo `
         -ArgumentList @('run', ('"' + $game + '"'), '--console', $Console, '--execute') `
@@ -189,10 +257,14 @@ try {
     $null = $p.Handle   # kept open so the exit code can be read when it ends (else it reads empty)
     "Started pid $($p.Id) at $(Get-Date -Format T)."
     $start = Get-Date
-    while (-not $p.HasExited -and ((Get-Date) - $start).TotalSeconds -lt $limit) { Start-Sleep -Seconds 5 }
+    while (-not $p.HasExited -and ((Get-Date) - $start).TotalSeconds -lt $limit) { Start-Sleep -Seconds 1 }
     $expired = -not $p.HasExited
     if ($expired) { Stop-Process -Id $p.Id -Force; $p.WaitForExit() }
-    @{ exitCode = $p.ExitCode; expired = $expired; ended = (Get-Date -Format o) } | ConvertTo-Json | Set-Content (Join-Path $run 'result.json')
+    # CLOSE GAME in the launcher leaves a mark first: then this run was closed by the player, not a crash.
+    $closing = Join-Path $env:LOCALAPPDATA 'ProjectMK\closing-game.txt'
+    $byPlayer = (Test-Path -LiteralPath $closing) -and (Get-Item -LiteralPath $closing).LastWriteTime -gt $start
+    if (Test-Path -LiteralPath $closing) { Remove-Item -LiteralPath $closing -Force -ErrorAction SilentlyContinue }
+    @{ exitCode = $p.ExitCode; expired = $expired; closedByPlayer = $byPlayer; ended = (Get-Date -Format o) } | ConvertTo-Json | Set-Content (Join-Path $run 'result.json')
     "Game ended (expired=$expired, exit=$($p.ExitCode))."
 } finally {
     foreach ($l in $locks) { $l.Dispose() }

@@ -10,13 +10,18 @@
 #   -Saves <name> -Do backup|restore|import   back up a build's saves (zip), put a backup back, or bring saves in from elsewhere
 #   -Delete <name>     back up its saves, take it off the list and delete its folder (only folders the launcher made)
 #   -PickBuildsFolder  ask where new builds go (saved per Windows user)
+#   -Caps              look at what every build can do (from its own victory.exe --help and source): its preload
+#                      command, DLSS support, and where its DLSS files are -> work\repo-status\<name>.caps.txt
+#   -GetDlss           get NVIDIA's DLSS files once into <root>\nvidia-sdk, shared by every build (from another
+#                      build that has them, else from NVIDIA's GitHub; kept only when signed by NVIDIA)
 # Status per build: work\repo-status\<name>.txt = "state|new changes|head|note|pid"; logs in work\repo-logs.
 # The launcher's own newest release: work\repo-status\_launcher.txt = "tag|exe download link" (written by -Check).
 # New builds go in <root>\Repos\<owner>-<repo> (or the folder chosen with -PickBuildsFolder): src (the code) plus their own data, cache and runs.
 # Save backups: <root>\backups\<build>\saves-<user>-<time>-<why>.zip (the newest 10 per build and user are kept).
 # Never writes to the game folder. Game builds are built from source; the only exe downloaded is the launcher's own release.
 param([switch]$Check, [string]$Update = '', [string]$Build = '', [string]$Add = '', [switch]$AddFromClipboard, [switch]$PickGame, [switch]$Setup,
-      [string]$SelfUpdate = '', [int]$WaitPid = 0, [string]$Saves = '', [string]$Do = '', [string]$Delete = '', [switch]$PickBuildsFolder)
+      [string]$SelfUpdate = '', [int]$WaitPid = 0, [string]$Saves = '', [string]$Do = '', [string]$Delete = '', [switch]$PickBuildsFolder,
+      [switch]$Caps, [switch]$GetDlss)
 $ErrorActionPreference = 'Continue'
 $work = $PSScriptRoot
 $config = Join-Path $work 'launcher-repos.txt'
@@ -352,10 +357,141 @@ function Test-OwnFolder($path) {
     $false
 }
 # A row of launcher-repos.txt taken off the list, with its status files.
+# ---- What a build can do. Read from the build itself (any fork, not a known list): its victory.exe's
+# commands and its source. Written to repo-status\<name>.caps.txt for the launcher:
+#   preload=preload | shaders+warm | shaders | warm | none | unknown (not built yet)
+#   dlss=1 when its source reads VICTORY_STREAMLINE_DIR, dlssdir=<where NVIDIA's files are found, or empty>
+#   exe=<its victory.exe's write time, ticks>: a newer exe means it has to be preloaded again
+$sharedSdk = Join-Path (Split-Path $work -Parent) 'nvidia-sdk'
+$dlssDlls = 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlss.dll', 'nvngx_dlssg.dll'
+function Test-DlssDir($bin) { [bool]($bin -and (Test-Path -LiteralPath (Join-Path $bin 'sl.interposer.dll'))) }
+function Find-DlssDir($r) {
+    $c = @()
+    if ($r) { $c += Join-Path $r.Dir 'nvidia-sdk\Streamline\bin\x64'; if ($r.Base) { $c += Join-Path $r.Base 'nvidia-sdk\Streamline\bin\x64' } }
+    $c += Join-Path $sharedSdk 'Streamline\bin\x64'
+    foreach ($o in Get-Repos) { $c += Join-Path $o.Dir 'nvidia-sdk\Streamline\bin\x64' }
+    $c | Where-Object { Test-DlssDir $_ } | Select-Object -First 1
+}
+function Get-VictoryCommands($exe) {
+    if (-not (Test-Path -LiteralPath $exe)) { return $null }
+    $out = & $exe --help 2>&1 | ForEach-Object { "$_" }
+    , @($out | ForEach-Object { if ($_ -match '^\s{2}([a-z][a-z0-9-]*)\s{2,}') { $Matches[1] } })
+}
+function Get-PreloadKind($cmds) {
+    if ($null -eq $cmds) { 'unknown' }
+    elseif ('preload' -in $cmds) { 'preload' }
+    elseif ('shaders' -in $cmds -and 'warm' -in $cmds) { 'shaders+warm' }
+    elseif ('shaders' -in $cmds) { 'shaders' }
+    elseif ('warm' -in $cmds) { 'warm' }
+    else { 'none' }
+}
+function Test-DlssSupport($r) {
+    $dirs = @('crates', 'apps', 'src') | ForEach-Object { Join-Path $r.Dir $_ } | Where-Object { Test-Path -LiteralPath $_ }
+    [bool]($dirs | ForEach-Object { Get-ChildItem -LiteralPath $_ -Recurse -Filter *.rs -ErrorAction SilentlyContinue } |
+        Select-String -Pattern 'VICTORY_STREAMLINE_DIR' -SimpleMatch -List | Select-Object -First 1)
+}
+function Get-Driver { (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Sort-Object { $_.Name -notmatch 'NVIDIA' } | Select-Object -First 1).DriverVersion }
+function Write-Caps($r) {
+    $exe = Join-Path $r.Dir 'target\release\victory.exe'
+    $file = Join-Path $statusDir "$($r.Name).caps.txt"
+    $stamp = if (Test-Path -LiteralPath $exe) { (Get-Item -LiteralPath $exe).LastWriteTimeUtc.Ticks } else { 0 }
+    $old = @{}
+    if (Test-Path -LiteralPath $file) { foreach ($l in [IO.File]::ReadAllLines($file)) { if ($l -match '^(\w+)=(.*)$') { $old[$Matches[1]] = $Matches[2] } } }
+    # asked again only when the exe changed (an update or rebuild)
+    if ($old['exe'] -eq "$stamp" -and $old['preload'] -and $old['preload'] -ne 'unknown') { $kind = $old['preload']; $dlss = $old['dlss'] }
+    else { $kind = Get-PreloadKind (Get-VictoryCommands $exe); $dlss = if (Test-DlssSupport $r) { '1' } else { '0' } }
+    Write-Text $file "preload=$kind`r`ndlss=$dlss`r`ndlssdir=$(Find-DlssDir $r)`r`nexe=$stamp`r`n"
+}
+function Write-AllCaps {
+    foreach ($r in Get-Repos) { try { Write-Caps $r } catch { } }
+    Write-Text (Join-Path $statusDir '_driver.txt') "$(Get-Driver)"
+}
+
+# NVIDIA's DLSS files, once for every build: <root>\nvidia-sdk\Streamline\bin\x64. Copied from a build that
+# already has them, else taken out of NVIDIA's Streamline release on GitHub (only the files needed, about
+# 70 MB, read straight out of the zip on the server). Each DLL must carry NVIDIA's signature to be kept.
+function Get-Range([string]$Url, [long]$First, [long]$Last) {
+    $q = [Net.HttpWebRequest]::Create($Url); $q.UserAgent = 'project-mk-launcher'; $q.AddRange($First, $Last)
+    $resp = $q.GetResponse()
+    try {
+        if ([int]$resp.StatusCode -ne 206) { throw 'the server does not give parts of the file' }
+        $m = New-Object IO.MemoryStream; $resp.GetResponseStream().CopyTo($m); , $m.ToArray()
+    } finally { $resp.Close() }
+}
+function Get-ZipFiles([string]$Url, [string]$Want, [string]$Into) {
+    $h = [Net.HttpWebRequest]::Create($Url); $h.Method = 'HEAD'; $h.UserAgent = 'project-mk-launcher'
+    $resp = $h.GetResponse(); $real = $resp.ResponseUri.AbsoluteUri; $len = $resp.ContentLength; $resp.Close()
+    # the zip's directory is at its end: find it, then ask for each wanted file by its place
+    $tailLen = [Math]::Min($len, 2MB)
+    $tail = Get-Range $real ($len - $tailLen) ($len - 1)
+    $end = -1
+    for ($i = $tail.Length - 22; $i -ge 0; $i--) { if ($tail[$i] -eq 0x50 -and $tail[$i + 1] -eq 0x4b -and $tail[$i + 2] -eq 5 -and $tail[$i + 3] -eq 6) { $end = $i; break } }
+    if ($end -lt 0) { throw 'no zip directory found' }
+    $dirSize = [BitConverter]::ToUInt32($tail, $end + 12); $dirAt = [BitConverter]::ToUInt32($tail, $end + 16)
+    $dir = if ($dirAt -ge $len - $tailLen) { $from = [int]($dirAt - ($len - $tailLen)); , $tail[$from..($from + $dirSize - 1)] } else { Get-Range $real $dirAt ($dirAt + $dirSize - 1) }
+    $at = 0
+    while ($at + 46 -le $dir.Length -and [BitConverter]::ToUInt32($dir, $at) -eq 0x02014b50) {
+        $method = [BitConverter]::ToUInt16($dir, $at + 10); $packed = [BitConverter]::ToUInt32($dir, $at + 20); $size = [BitConverter]::ToUInt32($dir, $at + 24)
+        $nameLen = [BitConverter]::ToUInt16($dir, $at + 28); $more = [BitConverter]::ToUInt16($dir, $at + 30) + [BitConverter]::ToUInt16($dir, $at + 32)
+        $headAt = [BitConverter]::ToUInt32($dir, $at + 42)
+        $name = [Text.Encoding]::UTF8.GetString($dir, $at + 46, $nameLen)
+        $at += 46 + $nameLen + $more
+        if ($name -notmatch $Want) { continue }
+        $piece = Get-Range $real $headAt ($headAt + 30 + $nameLen + 2048 + $packed - 1)
+        $dataAt = 30 + [BitConverter]::ToUInt16($piece, 26) + [BitConverter]::ToUInt16($piece, 28)
+        $out = [IO.MemoryStream]::new()
+        if ($method -eq 0) { $out.Write($piece, $dataAt, [int]$packed) }
+        elseif ($method -eq 8) { $z = [IO.Compression.DeflateStream]::new([IO.MemoryStream]::new($piece, $dataAt, [int]$packed), [IO.Compression.CompressionMode]::Decompress); $z.CopyTo($out); $z.Close() }
+        else { throw "$name is packed in an unknown way ($method)" }
+        if ($out.Length -ne $size) { throw "$name came out the wrong size" }
+        $rel = ($name -replace '^.*?(?=(bin/x64/|license\.txt$))', '') -replace '/', '\'
+        $to = Join-Path $Into $rel
+        [void][IO.Directory]::CreateDirectory((Split-Path $to -Parent))
+        [IO.File]::WriteAllBytes($to, $out.ToArray())
+        "  $rel  $([math]::Round($size / 1MB, 1)) MB"
+    }
+}
+function Get-SharedDlss {
+    $sl = Join-Path $sharedSdk 'Streamline'
+    $bin = Join-Path $sl 'bin\x64'
+    if (Test-DlssDir $bin) { return "already there: $bin" }
+    $have = Get-Repos | ForEach-Object { Join-Path $_.Dir 'nvidia-sdk\Streamline' } | Where-Object { Test-DlssDir (Join-Path $_ 'bin\x64') } | Select-Object -First 1
+    if ($have) {
+        [void][IO.Directory]::CreateDirectory($sharedSdk)
+        Copy-Item -LiteralPath $have -Destination $sharedSdk -Recurse -Force
+        "copied from $have"
+    } else {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $tag = 'v2.14.16'
+        $names = ($dlssDlls | ForEach-Object { [regex]::Escape($_) }) -join '|'
+        Get-ZipFiles "https://github.com/NVIDIA-RTX/Streamline/releases/download/$tag/streamline-sdk-$tag.zip" "(^|/)bin/x64/($names|[^/]*license[^/]*\.txt)$|^([^/]+/)?license\.txt$" $sl
+        "from NVIDIA's GitHub (Streamline $tag)"
+    }
+    # loaded into the game: each must be signed by NVIDIA, else it is deleted
+    foreach ($n in $dlssDlls) {
+        $f = Join-Path $bin $n
+        if (-not (Test-Path -LiteralPath $f)) { throw "$n is missing" }
+        $sig = Get-AuthenticodeSignature -FilePath $f
+        if ($sig.Status -ne 'Valid' -or "$($sig.SignerCertificate.Subject)" -notmatch 'NVIDIA') { Remove-Item -LiteralPath $f -Force; throw "$n is not signed by NVIDIA, removed" }
+    }
+    "signed by NVIDIA: $bin"
+}
+# after a build is built: what it can do, and its DLSS files when it uses DLSS and none are found
+function Complete-Build($r, $log) {
+    Write-Caps $r
+    $c = [IO.File]::ReadAllText((Join-Path $statusDir "$($r.Name).caps.txt"))
+    if ($c -match 'dlss=1' -and $c -match 'dlssdir=\r?\n') {
+        Set-State $r.Name 'BUILDING' 0 "getting NVIDIA's DLSS files"
+        "=== NVIDIA's DLSS files (shared)  $(Get-Date)" | Add-Content -LiteralPath $log
+        try { Get-SharedDlss 2>&1 | ForEach-Object { "$_" } | Add-Content -LiteralPath $log } catch { "could not get them: $($_.Exception.Message)" | Add-Content -LiteralPath $log }
+        Write-AllCaps
+    }
+}
+
 function Remove-Row($name) {
     $keep = [IO.File]::ReadAllLines($config) | Where-Object { -not ($_.Contains('|') -and $_.Split('|')[0] -eq $name) }
     Write-Text $config (($keep -join "`r`n") + "`r`n")
-    foreach ($ext in 'txt', 'news.txt') { Remove-Item -LiteralPath (Join-Path $statusDir "$name.$ext") -Force -ErrorAction SilentlyContinue }
+    foreach ($ext in 'txt', 'news.txt', 'caps.txt') { Remove-Item -LiteralPath (Join-Path $statusDir "$name.$ext") -Force -ErrorAction SilentlyContinue }
 }
 
 $lock = $null
@@ -387,6 +523,18 @@ try {
                 Set-State $r.Name 'OK' 0 'up to date'
             }
         }
+        Write-AllCaps
+        exit 0
+    }
+    if ($Caps) { Write-AllCaps; exit 0 }
+    if ($GetDlss) {
+        $dl = Join-Path $statusDir '_dlss.txt'
+        Write-Text $dl "BUSY|getting NVIDIA's DLSS files|$PID"
+        try {
+            $msg = Get-SharedDlss | Select-Object -Last 1
+            Write-Text $dl "OK|$msg|$PID"
+        } catch { Write-Text $dl "FAILED|$($_.Exception.Message -replace '[|\r\n]', ' ')|$PID" }
+        Write-AllCaps
         exit 0
     }
 
@@ -431,6 +579,7 @@ try {
         }
         if (Invoke-Build $r $log) {
             if ($Update -and $r.Kind -eq 'vibr') { New-VibrCache $r }
+            Complete-Build $r $log
             $left = Get-NewCount $r
             if ($left -gt 0) { Set-State $r.Name 'NEW' $left 'rebuilt, updates still waiting' }
             else {
@@ -627,7 +776,7 @@ try {
         [IO.File]::AppendAllText($config, "$name|$dir|origin/$branch|fork|$base`r`n", (New-Object Text.UTF8Encoding $false))
         Remove-Item -LiteralPath $addFile -Force -ErrorAction SilentlyContinue
         $r = Get-Repos | Where-Object Name -eq $name
-        if (Invoke-Build $r $log) { Set-State $name 'OK' 0 'added and built, pick its card to play it' }
+        if (Invoke-Build $r $log) { Complete-Build $r $log; Set-State $name 'OK' 0 'added and built, pick its card to play it' }
         else { Set-State $name 'FAILED' 0 $(if ($script:noRust) { $needRust } else { 'added, but the build failed, see repo-logs' }) }
     }
 }
