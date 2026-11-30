@@ -3199,6 +3199,14 @@ impl App {
         if !self.shown_window {
             window.set_visible(true);
             self.shown_window = true;
+            // After an update: this new launcher is up and showing, so the old one it replaced can go.
+            if self.snapshot.is_none() {
+                if let Ok(exe) = std::env::current_exe() {
+                    let mut old = exe.into_os_string();
+                    old.push(".old");
+                    let _ = std::fs::remove_file(old);
+                }
+            }
         }
         // keep the controller focus on something that is still there (pages and panels change)
         if self.pad_mode {

@@ -17,7 +17,7 @@ Each Windows user on the PC gets their own saves. When you close the launcher, i
 
 ## Launcher updates
 
-Each time the launcher checks for build updates (when it starts, and with CHECK FOR UPDATES), it also looks at this repo's latest release. If that release is newer than the running launcher, a **NEW LAUNCHER** card shows in the sidebar. Press **UPDATE** and it downloads the new exe, swaps it in and restarts. Your settings, saves and builds stay as they are.
+Each time the launcher checks for build updates (when it starts, and with CHECK FOR UPDATES), it also looks at this repo's latest release. If that release is newer than the running launcher, a **NEW LAUNCHER** card shows in the sidebar. Press **UPDATE** and it downloads the new exe, swaps it in and restarts, then deletes the old exe. Your settings, saves and builds stay as they are.
 
 To put out an update:
 1. Raise `version` in `Cargo.toml`, for example to 1.2.0.
