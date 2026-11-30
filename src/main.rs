@@ -4587,27 +4587,18 @@ fn main() {
             _ => {}
         }
         if installed.is_none() {
-            if moved {
-                // a download while your builds are in another launcher folder: offer to install
-                // there (it replaces the old launcher and keeps everything)
-                install_mode = true;
-            } else if has_builds(&root) || root.join("work").join("mk-repos.ps1").exists() {
-                // set up before installs existed (or kept where it is): make it a normal install in place
-                if same_dir(&exe_dir, &root) {
-                    let named = root.join(EXE_NAME);
-                    if !named.exists() {
-                        let _ = std::fs::rename(&me, &named);
-                    }
-                    if named.exists() {
-                        let mut text = Text::load();
-                        let _ = install_to(&root, &mut text);
-                    }
-                }
-            } else {
-                // a fresh download: ask where to install first
-                install_mode = true;
-            }
+            // Not installed yet: always the install screen first. When builds are already in a
+            // launcher folder (this one or the remembered one), it suggests that folder, so
+            // installing keeps them all and replaces the old launcher.
+            install_mode = true;
         }
+        // what this start decided (kept short), to see why on a PC we can't look at
+        let log = mk_dir().join("start-log.txt");
+        let old = std::fs::read_to_string(&log).unwrap_or_default();
+        let keep: Vec<&str> = old.lines().rev().take(30).collect::<Vec<_>>().into_iter().rev().collect();
+        let line = format!("v{VERSION} exe={} root={} moved={moved} installed={:?} install_screen={install_mode}", me.display(), root.display(), installed);
+        let _ = std::fs::create_dir_all(mk_dir());
+        let _ = std::fs::write(&log, format!("{}\n{line}\n", keep.join("\n")).trim_start());
     }
     // the install screen runs even while an older launcher is open (installing closes that one)
     if snapshot.is_none() && !install_mode && !single_instance() {
@@ -4655,8 +4646,8 @@ fn main() {
         onedrive: in_onedrive(&repos_root(&root)),
         root: root.clone(),
         install_mode,
-        install_dir: if moved { root.to_string_lossy().into_owned() } else { default_install_dir().to_string_lossy().into_owned() },
-        home_builds: moved.then(|| root.to_string_lossy().into_owned()),
+        install_dir: if moved || has_builds(&root) { root.to_string_lossy().into_owned() } else { default_install_dir().to_string_lossy().into_owned() },
+        home_builds: (moved || has_builds(&root)).then(|| root.to_string_lossy().into_owned()),
         inst_err: String::new(),
     };
     // Look for updates once at every start (fetch only; nothing is changed until UPDATE is pressed).

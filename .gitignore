@@ -1,2 +1,6 @@
 target/
 *.bak*
+setup/target/
+setup/setup.res
+setup/setup.rc
+setup/setup.ico

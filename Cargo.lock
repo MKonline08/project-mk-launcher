@@ -1144,7 +1144,7 @@ dependencies = [
 
 [[package]]
 name = "project-mk-launcher"
-version = "1.4.1"
+version = "1.4.2"
 dependencies = [
  "ab_glyph",
  "softbuffer",

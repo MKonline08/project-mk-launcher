@@ -4,12 +4,17 @@ A launcher for VIctory builds. You can pick a build, play it, preload its shader
 
 ## Install
 
-1. Download `Project-MK-Launcher.exe` from the latest release and run it.
-2. It asks where to install. It suggests the drive with the most free space, for example `D:\Project MK`. Builds you add go there too, about 10 GB each.
-3. Press **INSTALL**. It copies itself there and adds Start menu and desktop shortcuts. It also shows up in Windows' **Apps** list, which has an **Uninstall** button. After that, open it from the shortcut. You can delete the downloaded exe.
-   - Running a downloaded exe again just opens the installed launcher. If the download is newer, it updates the installed one first.
+1. Download **`Project-MK-Setup.exe`** from the latest release and run it. It is a normal Windows installer.
+2. Pick the install folder. It suggests the drive with the most free space, for example `D:\Project MK`. Builds you add go there too, about 10 GB each. If you already have a launcher folder with builds, it suggests that one, so nothing gets lost.
+3. Press **Install**, then **Finish**. That's when you get:
+   - Start menu and desktop shortcuts
+   - an entry in Windows' **Apps** list, which has an **Uninstall** button
+   - the launcher, started for you
+
+   You can delete the setup file afterwards.
+   - Running the setup again updates the launcher in place. Your builds, saves and settings stay.
    - Uninstalling removes the launcher and its shortcuts. Your builds, saves and backups stay in the folder.
-   - A launcher set up before 1.4.0, in a folder with builds, turns itself into an install in that same folder.
+   - `Project-MK-Launcher.exe` is the launcher on its own, which is what in-app updates use. If you run it directly, it shows its own install screen.
 4. The first time, it asks for your game folder, which is the one with `game_scarlett_master.exe` in it. It only reads that folder and never changes anything in it.
 5. Go to **BUILDS**, then **ADD A BUILD**, and paste a build's GitHub link, for example `https://github.com/trustno1-coder/VIctory-NVIDIA`.
    - If the PC doesn't have the build tools yet (Git, Rust and Visual Studio Build Tools), the panel shows **INSTALL TOOLS**. That button installs them with winget, Windows' own installer, which takes 10 to 30 minutes.
@@ -56,11 +61,13 @@ Each time the launcher checks for build updates (when it starts, and with CHECK 
 To put out an update:
 1. Raise `version` in `Cargo.toml`, for example to 1.5.0.
 2. Build it.
-3. Make a GitHub release tagged `v1.5.0` with the exe attached.
+3. Build the setup with `setup\build-setup.ps1`. It packs the launcher inside it.
+4. Make a GitHub release tagged `v1.5.0`. Attach `Project-MK-Launcher.exe` first and `Project-MK-Setup.exe` second.
 
 ## What's in here
 
 - `src/main.rs` is the launcher (Rust: winit, softbuffer and tiny-skia).
+- `setup/` is the installer (Rust and plain Windows controls), with the launcher packed inside.
 - `embed/` holds the scripts built into the exe, which it unpacks into `work` on first start:
   - `mk-repos.ps1` checks for updates, updates, rebuilds, adds and deletes builds, backs up and brings in saves, and installs the tools.
   - `launch-victorynvidia.ps1` starts VIctory-NVIDIA and the builds you add.

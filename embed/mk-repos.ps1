@@ -67,7 +67,8 @@ $launcherFile = Join-Path $statusDir '_launcher.txt'
 function Get-LauncherRelease {
     try {
         $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$launcherRepo/releases/latest" -Headers @{ 'User-Agent' = 'project-mk-launcher' } -TimeoutSec 15
-        $asset = $rel.assets | Where-Object { $_.name -like '*.exe' } | Select-Object -First 1
+        # the launcher itself, not the setup (Project-MK-Setup.exe) that comes with it
+        $asset = @($rel.assets | Where-Object { $_.name -eq 'Project-MK-Launcher.exe' }) + @($rel.assets | Where-Object { $_.name -like '*.exe' -and $_.name -notlike '*Setup*' }) | Select-Object -First 1
         if ($rel.tag_name -and $asset) { Write-Text $launcherFile "$($rel.tag_name)|$($asset.browser_download_url)" }
     } catch { }
 }
