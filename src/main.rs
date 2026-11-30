@@ -306,6 +306,17 @@ fn engines() -> Vec<&'static Engine> {
 fn title_case(s: &str) -> String {
     s.split(' ').map(|w| { let mut c = w.chars(); c.next().map(|f| f.to_string() + &c.as_str().to_lowercase()).unwrap_or_default() }).collect::<Vec<_>>().join(" ")
 }
+/// This launcher's version (Cargo.toml); a GitHub release with a higher tag is an update.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Whether `tag` ("v1.2.0") is a higher version than `than` ("1.1.0").
+fn newer_version(tag: &str, than: &str) -> bool {
+    let parts = |v: &str| -> Vec<u32> { v.trim().trim_start_matches(['v', 'V']).split('.').map(|x| x.trim().parse().unwrap_or(0)).collect() };
+    let (mut a, mut b) = (parts(tag), parts(than));
+    let n = a.len().max(b.len());
+    a.resize(n, 0);
+    b.resize(n, 0);
+    a > b
+}
 fn leak(s: String) -> &'static str {
     Box::leak(s.into_boxed_str())
 }
@@ -516,6 +527,8 @@ fn load_engine(work: &FsPath) -> usize {
 // ---------------------------------------------------------------- live status (background thread)
 #[derive(Clone, Default)]
 struct Status {
+    /// A newer launcher release on GitHub (its tag), from work\repo-status\_launcher.txt.
+    launcher_new: Option<String>,
     ready: bool,
     game: bool,
     pre: bool,
@@ -715,6 +728,10 @@ fn status_thread(work: PathBuf, engine: Arc<AtomicUsize>, out: Arc<Mutex<Status>
         s.engine = ei;
         s.build = build_tag(&work, eng);
         (s.repos, s.adding) = read_repo_rows(&work);
+        s.launcher_new = std::fs::read_to_string(work.join("repo-status").join("_launcher.txt"))
+            .ok()
+            .and_then(|t| t.trim().trim_start_matches('\u{feff}').split('|').next().map(str::to_string))
+            .filter(|tag| newer_version(tag, VERSION));
         // A job whose script is gone (closed, crashed, PC restarted) is not busy any more.
         let have_procs = !sys.processes().is_empty();
         for row in s.repos.iter_mut().chain(s.adding.iter_mut()) {
@@ -1073,6 +1090,14 @@ mod tests {
         assert_eq!(std::fs::read(dir.join(n1)).unwrap(), b"mine");
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(title_case("VISUAL STUDIO BUILD TOOLS"), "Visual Studio Build Tools");
+    }
+    #[test]
+    fn launcher_versions_compare() {
+        assert!(newer_version("v1.2.0", "1.1.0"));
+        assert!(newer_version("v1.10", "1.9.3"));
+        assert!(!newer_version("v1.1.0", "1.1.0"));
+        assert!(!newer_version("1.0.9", "1.1.0"));
+        assert!(!newer_version("junk", "1.1.0"));
     }
     #[test]
     fn launcher_prefs_default_and_parse() {
@@ -2279,7 +2304,7 @@ impl Renderer {
         draw_shape(pm, &mk, ox + 43.5 - mk.width / 2.0, 50.5, &solid(cg(255.0 * a, GOLD)), ts);
         let name = self.text.shape(F::Bold, "PROJECT MK", 13.0, 2.6);
         draw_shape(pm, &name, ox + 72.0, 42.0, &solid(c(240.0 * a, 255, 255, 255)), ts);
-        let tag = self.text.shape(F::Bold, "LAUNCHER", 9.0, 3.0);
+        let tag = self.text.shape(F::Bold, &format!("LAUNCHER  {VERSION}"), 9.0, 3.0);
         draw_shape(pm, &tag, ox + 72.0, 57.0, &solid(c(150.0 * a, 196, 192, 214)), ts);
 
         let new_count = st.repos.iter().filter(|r| r.state == "NEW").count();
@@ -2305,6 +2330,18 @@ impl Renderer {
                 draw_shape(pm, &nb, ox + sw - 32.0 - bw + (bw - nb.width) / 2.0, y + 24.0, &solid(cg(255.0 * ka, INK)), ts);
             }
             self.hits.push(Hit { id: *id, x: ox + 14.0, y, w: sw - 28.0, h: 40.0, on: true });
+        }
+        // a newer launcher on GitHub: one click updates it
+        if let Some(tag) = &st.launcher_new {
+            let (cx, cy, cw) = (ox + 14.0, 270.0, sw - 28.0);
+            let blink = 0.8 + 0.2 * (t * 2.5).sin();
+            fill(pm, rrect(cx, cy, cw, 92.0, 5.0), &solid(c(20.0 * a, 255, 255, 255)), ts);
+            stroke(pm, rrect(cx + 0.5, cy + 0.5, cw - 1.0, 91.0, 5.0), 1.0, cg(150.0 * a * blink, GOLD), ts);
+            let l1 = self.text.shape(F::Bold, "NEW LAUNCHER", 9.5, 2.4);
+            draw_shape(pm, &l1, cx + 14.0, cy + 22.0, &solid(cg(230.0 * a, GOLD)), ts);
+            let l2 = self.text.shape(F::Ui, &format!("{} is out", tag.trim_start_matches(['v', 'V'])), 12.5, 0.2);
+            draw_shape(pm, &l2, cx + 14.0, cy + 40.0, &solid(c(220.0 * a, 230, 226, 244)), ts);
+            self.button_gold(pm, ts, "self_update", cx + 12.0, cy + 50.0, cw - 24.0, 30.0, "UPDATE", !st.any_game, hover, a);
         }
         // drives found on this PC, at the bottom of the sidebar
         let nd = st.drives.len().min(4);
@@ -3018,6 +3055,19 @@ impl App {
                     let name = leak(row.name.clone());
                     run_script(&work, "mk-repos.ps1", &[if new { "-Update" } else { "-Build" }, name], true);
                     r.toast(&format!("{} {}", if new { "UPDATING" } else { "REBUILDING" }, row.name), t);
+                }
+            }
+            "self_update" => {
+                // the script downloads it, waits for this launcher to close, swaps the exe and starts it
+                let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                let pid = std::process::id().to_string();
+                if st.any_game {
+                    r.toast("CLOSE THE GAME FIRST", t);
+                } else if !exe.is_empty() && run_script(&work, "mk-repos.ps1", &["-SelfUpdate", leak(exe), "-WaitPid", leak(pid)], true).is_some() {
+                    r.toast("UPDATING THE LAUNCHER", t);
+                    r.close_at = t + 0.8;
+                } else {
+                    r.toast("COULD NOT START THE UPDATE", t);
                 }
             }
             "settings" => {

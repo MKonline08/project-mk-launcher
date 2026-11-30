@@ -15,6 +15,15 @@ A launcher for VIctory builds. You can pick a build, play it, preload its shader
 
 Each Windows user on the PC gets their own saves. When you close the launcher, it stays in the hidden icons by the clock and uses almost nothing. You can change that in Settings.
 
+## Launcher updates
+
+Each time the launcher checks for build updates (when it starts, and with CHECK FOR UPDATES), it also looks at this repo's latest release. If that release is newer than the running launcher, a **NEW LAUNCHER** card shows in the sidebar. Press **UPDATE** and it downloads the new exe, swaps it in and restarts. Your settings, saves and builds stay as they are.
+
+To put out an update:
+1. Raise `version` in `Cargo.toml`, for example to 1.2.0.
+2. Build it.
+3. Make a GitHub release tagged `v1.2.0` with the exe attached.
+
 ## What's in here
 
 - `src/main.rs` is the launcher (Rust: winit, softbuffer and tiny-skia).

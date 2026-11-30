@@ -6,10 +6,13 @@
 #   -AddFromClipboard  the same with a link copied to the clipboard
 #   -PickGame          ask for the game folder (first start) and save it for every build
 #   -Setup             install what building needs and this PC lacks (Git, Rust, Visual Studio Build Tools) with winget
+#   -SelfUpdate <exe> -WaitPid <pid>  replace the launcher with the newest release of its own GitHub repo, then start it
 # Status per build: work\repo-status\<name>.txt = "state|new changes|head|note|pid"; logs in work\repo-logs.
+# The launcher's own newest release: work\repo-status\_launcher.txt = "tag|exe download link" (written by -Check).
 # New builds go in <root>\Repos\<owner>-<repo>: src (the code) plus their own data, cache and runs.
-# Never writes to the game folder. No prebuilt exes are downloaded.
-param([switch]$Check, [string]$Update = '', [string]$Build = '', [string]$Add = '', [switch]$AddFromClipboard, [switch]$PickGame, [switch]$Setup)
+# Never writes to the game folder. Game builds are built from source; the only exe downloaded is the launcher's own release.
+param([switch]$Check, [string]$Update = '', [string]$Build = '', [string]$Add = '', [switch]$AddFromClipboard, [switch]$PickGame, [switch]$Setup,
+      [string]$SelfUpdate = '', [int]$WaitPid = 0)
 $ErrorActionPreference = 'Continue'
 $work = $PSScriptRoot
 $config = Join-Path $work 'launcher-repos.txt'
@@ -43,6 +46,48 @@ function Get-MissingTools {
         Get-ChildItem -Path (Join-Path $_ 'Microsoft Visual Studio\*\*\VC\Tools\MSVC') -Directory -ErrorAction SilentlyContinue }
     if (-not (Test-Path -LiteralPath (Join-Path $work 'toolchain\msvc')) -and -not $vc) { $miss += 'buildtools' }
     $miss
+}
+
+# The launcher's own releases (a public repo: no login needed).
+$launcherRepo = 'MKonline08/project-mk-launcher'
+$launcherFile = Join-Path $statusDir '_launcher.txt'
+function Get-LauncherRelease {
+    try {
+        $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/$launcherRepo/releases/latest" -Headers @{ 'User-Agent' = 'project-mk-launcher' } -TimeoutSec 15
+        $asset = $rel.assets | Where-Object { $_.name -like '*.exe' } | Select-Object -First 1
+        if ($rel.tag_name -and $asset) { Write-Text $launcherFile "$($rel.tag_name)|$($asset.browser_download_url)" }
+    } catch { }
+}
+
+if ($SelfUpdate) {
+    # Download first; the old exe is only replaced by a whole, real Windows program from the launcher's own repo.
+    $ok = $false
+    $new = "$SelfUpdate.new"
+    try {
+        $url = ([IO.File]::ReadAllText($launcherFile)).Trim().Split('|')[1]
+        if ($url -match ('^https://github\.com/' + [regex]::Escape($launcherRepo) + '/releases/download/')) {
+            $ProgressPreference = 'SilentlyContinue'
+            Invoke-WebRequest -Uri $url -OutFile $new -UseBasicParsing -TimeoutSec 300 -Headers @{ 'User-Agent' = 'project-mk-launcher' }
+            $head = [byte[]]::new(2)
+            $fs = [IO.File]::OpenRead($new); [void]$fs.Read($head, 0, 2); $len = $fs.Length; $fs.Dispose()
+            $ok = $head[0] -eq 0x4D -and $head[1] -eq 0x5A -and $len -gt 500KB
+        }
+    } catch { $ok = $false }
+    if ($WaitPid) { try { Wait-Process -Id $WaitPid -Timeout 30 -ErrorAction Stop } catch { } }
+    if ($ok) {
+        try {
+            $old = "$SelfUpdate.old"
+            Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+            Move-Item -LiteralPath $SelfUpdate -Destination $old -Force -ErrorAction Stop
+            Move-Item -LiteralPath $new -Destination $SelfUpdate -Force -ErrorAction Stop
+        } catch {
+            # put the old one back if the swap went half way
+            if (-not (Test-Path -LiteralPath $SelfUpdate) -and (Test-Path -LiteralPath "$SelfUpdate.old")) { Move-Item -LiteralPath "$SelfUpdate.old" -Destination $SelfUpdate -Force }
+        }
+    }
+    Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
+    Start-Process -FilePath $SelfUpdate -WorkingDirectory (Split-Path $SelfUpdate -Parent)
+    exit 0
 }
 
 if ($Setup) {
@@ -206,6 +251,7 @@ function New-VibrCache($r) {
 $lock = $null
 try {
     if ($Check) {
+        Get-LauncherRelease
         foreach ($r in Get-Repos) {
             $cur = Get-State $r.Name
             if ($cur -and $cur.Busy) { continue }   # an update or build is running: leave its state alone
