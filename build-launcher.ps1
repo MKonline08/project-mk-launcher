@@ -14,6 +14,12 @@ $env:LIB = ((@(Join-Path $vc.FullName 'lib/x64')) + (@('ucrt', 'um') | ForEach-O
 $ve = Join-Path $work 'victory-env'
 $env:CARGO_HOME = "$ve/cargo"; $env:RUSTUP_HOME = "$ve/rustup"; $env:RUSTUP_TOOLCHAIN = '1.98.1-x86_64-pc-windows-msvc'
 Set-Location $PSScriptRoot
+# The scripts built into the exe (embed\) are copied from where they are used on this PC, when they are there.
+$nvRow = Get-Content -LiteralPath (Join-Path $work 'launcher-repos.txt') -ErrorAction SilentlyContinue | Where-Object { ($_ -split '\|')[3] -eq 'nvidia' } | Select-Object -First 1
+$nvScript = if ($nvRow) { Join-Path ($nvRow -split '\|')[4] 'launch-victorynvidia.ps1' } else { '' }
+foreach ($src in (Join-Path $work 'mk-repos.ps1'), (Join-Path $work 'launch-vibr.ps1'), $nvScript) {
+    if ($src -and (Test-Path -LiteralPath $src)) { Copy-Item -LiteralPath $src -Destination (Join-Path $PSScriptRoot 'embed') -Force }
+}
 $cargo = "$ve/cargo/bin/cargo.exe"
 if ($Test) { & $cargo test --release --offline 2>&1 | ForEach-Object { "$_" }; exit $LASTEXITCODE }
 & $cargo build --release --offline 2>&1 | ForEach-Object { "$_" }

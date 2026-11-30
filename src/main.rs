@@ -270,86 +270,93 @@ struct Engine {
     runs: (Option<&'static str>, &'static str),
     git_head: &'static str,
 }
-const BUILTIN: [Engine; 2] = [
-    Engine {
-        name: "VI-BR-PORT",
-        exe_dir: r"\work\vi-br-port\",
-        // Always 1920x1080: the warmed pipelines (PRELOAD) are for that output size, and
-        // another size makes the title ask for ~4,000 pipelines that are not there
-        // (10-12 fps while they build, run 2026-11-26 18:02 at 1600x900).
-        // Since 2026-11-27: branch local/good-1127 with upstream's play.ps1 settings (-Upstream)
-        // and its own cache (vibr-cache-1127): 13.8 fps in the world against 10-11 at equal draws.
-        // The old -Fast build: target\release\good-upstream-backup\victory.exe, cache vibr-data\cache.
-        play: ("launch-vibr.ps1", &["-Upstream", "-Cache", "vibr-cache-1129", "-Seconds", "0", "-Display", "1920x1080"]),
-        preload: ("launch-vibr.ps1", &["-Upstream", "-Cache", "vibr-cache-1129", "-Warm", "-Display", "1920x1080"]),
-        runs: (None, "vibr-run-"),
-        git_head: r"VI-BR-PORT\.git\HEAD",
-    },
-    // trustno1-coder VIctory-NVIDIA (2026-11-27, 0cef07e): steadier frames and better light than
-    // VI-BR-PORT here (frame-time spread 63 ms against 97), Series S, no DLSS / frame generation.
-    // (victory-fork, the former second choice, stays in D:\VictoryFork-Source, off the launcher.)
-    Engine {
-        name: "VICTORY-NVIDIA",
-        exe_dir: r"d:\victorynvidia-source\",
-        play: (r"D:\VictoryNvidia-Source\launch-victorynvidia.ps1", &["-Seconds", "0"]),
-        preload: (r"D:\VictoryNvidia-Source\launch-victorynvidia.ps1", &["-Warm"]),
-        runs: (Some(r"D:\VictoryNvidia-Source\runs"), "run-"),
-        git_head: r"D:\VictoryNvidia-Source\VIctory-NVIDIA\.git\HEAD",
-    },
-];
-/// Built-in engines plus the forks added in the REPOS panel (work\launcher-repos.txt, kind "fork").
+/// VI-BR-PORT, when its code is in <root>\work\VI-BR-PORT.
+const VIBR: Engine = Engine {
+    name: "VI-BR-PORT",
+    exe_dir: r"\work\vi-br-port\",
+    // Always 1920x1080: the warmed pipelines (PRELOAD) are for that output size, and
+    // another size makes the title ask for ~4,000 pipelines that are not there
+    // (10-12 fps while they build, run 2026-11-26 18:02 at 1600x900).
+    play: ("launch-vibr.ps1", &["-Upstream", "-Cache", "vibr-cache-1129", "-Seconds", "0", "-Display", "1920x1080"]),
+    preload: ("launch-vibr.ps1", &["-Upstream", "-Cache", "vibr-cache-1129", "-Warm", "-Display", "1920x1080"]),
+    runs: (None, "vibr-run-"),
+    git_head: r"VI-BR-PORT\.git\HEAD",
+};
+/// Shown when no build is installed yet (a fresh download): PLAY sends you to ADD A BUILD.
+const NO_BUILD: Engine = Engine {
+    name: "NO BUILD YET",
+    exe_dir: "\u{0}",
+    play: ("", &[]),
+    preload: ("", &[]),
+    runs: (None, "\u{0}"),
+    git_head: "",
+};
+/// The installed builds: VI-BR-PORT, VICTORY-NVIDIA and the ones added in BUILDS
+/// (work\launcher-repos.txt). Never empty: NO_BUILD when there is none.
 static ENGINE_LIST: std::sync::RwLock<Vec<&'static Engine>> = std::sync::RwLock::new(Vec::new());
 fn engines() -> Vec<&'static Engine> {
     let g = ENGINE_LIST.read().unwrap();
     if g.is_empty() {
-        BUILTIN.iter().collect()
+        vec![&NO_BUILD]
     } else {
         g.clone()
     }
 }
+/// "VISUAL STUDIO BUILD TOOLS" -> "Visual Studio Build Tools" (GIT stays Git).
+fn title_case(s: &str) -> String {
+    s.split(' ').map(|w| { let mut c = w.chars(); c.next().map(|f| f.to_string() + &c.as_str().to_lowercase()).unwrap_or_default() }).collect::<Vec<_>>().join(" ")
+}
 fn leak(s: String) -> &'static str {
     Box::leak(s.into_boxed_str())
 }
-/// Adds any fork listed in launcher-repos.txt that is not an engine yet. Each fork runs through the
-/// NVIDIA launch script with its own -Base folder (data, cache, runs) and its own -Repo (code).
+/// Brings the build list up to date with what is installed. VICTORY-NVIDIA runs its own launch
+/// script; every added build runs the NVIDIA script with its own -Base (data, cache, runs) and
+/// -Repo (code): the NVIDIA build's copy, or work\launch-victorynvidia.ps1 without one.
 fn sync_engines(work: &FsPath) {
     let text = std::fs::read_to_string(work.join("launcher-repos.txt")).unwrap_or_default();
-    let mut list = ENGINE_LIST.write().unwrap();
-    if list.is_empty() {
-        list.extend(BUILTIN.iter());
-    }
-    // The NVIDIA build may sit somewhere else on another PC: its row's data folder decides.
     let rows: Vec<Vec<String>> = text
         .lines()
         .map(|l| l.trim().trim_start_matches('\u{feff}'))
         .filter(|l| !l.starts_with('#') && l.contains('|'))
         .map(|l| l.split('|').map(str::to_string).collect())
+        .filter(|f: &Vec<String>| f.len() >= 5)
         .collect();
-    let nv_base = rows.iter().find(|f| f.len() >= 5 && f[3] == "nvidia" && !f[4].is_empty()).map(|f| f[4].clone()).unwrap_or_else(|| r"D:\VictoryNvidia-Source".into());
-    let nv_path = format!("{nv_base}\\launch-victorynvidia.ps1");
-    let has_new_fork = rows.iter().any(|f| f.len() >= 5 && f[3] == "fork" && !list.iter().any(|e| e.name == f[0]));
-    let slot = list.iter().position(|e| e.name == "VICTORY-NVIDIA");
-    let nv_moved = slot.is_some_and(|i| list[i].play.0 != nv_path);
-    if !has_new_fork && !nv_moved {
-        return; // nothing new: leak nothing
+    let nv_base = rows.iter().find(|f| f[3] == "nvidia" && !f[4].is_empty()).map(|f| f[4].clone());
+    let nv_script = match &nv_base {
+        Some(b) => format!("{b}\\launch-victorynvidia.ps1"),
+        None => work.join("launch-victorynvidia.ps1").to_string_lossy().into_owned(),
+    };
+    let mut list = ENGINE_LIST.write().unwrap();
+    let mut changed = false;
+    if work.join("VI-BR-PORT").join(".git").exists() && !list.iter().any(|e| e.name == VIBR.name) {
+        list.push(&VIBR);
+        changed = true;
     }
-    let nv: &'static str = leak(nv_path);
-    if let Some(slot) = slot {
-        if nv_moved {
-            list[slot] = Box::leak(Box::new(Engine {
+    if let Some(base) = &nv_base {
+        let slot = list.iter().position(|e| e.name == "VICTORY-NVIDIA");
+        if slot.is_none_or(|i| list[i].play.0 != nv_script) {
+            let nv: &'static str = leak(nv_script.clone());
+            let e: &'static Engine = Box::leak(Box::new(Engine {
                 name: "VICTORY-NVIDIA",
-                exe_dir: leak(format!("{}\\", nv_base.to_lowercase())),
+                exe_dir: leak(format!("{}\\", base.to_lowercase())),
                 play: (nv, &["-Seconds", "0"]),
                 preload: (nv, &["-Warm"]),
-                runs: (Some(leak(format!("{nv_base}\\runs"))), "run-"),
-                git_head: leak(format!("{nv_base}\\VIctory-NVIDIA\\.git\\HEAD")),
+                runs: (Some(leak(format!("{base}\\runs"))), "run-"),
+                git_head: leak(format!("{base}\\VIctory-NVIDIA\\.git\\HEAD")),
             }));
+            match slot {
+                Some(i) => list[i] = e,
+                None => list.push(e),
+            }
+            changed = true;
         }
     }
+    let mut fork_script: Option<&'static str> = None;
     for f in &rows {
-        if f.len() < 5 || f[3] != "fork" || list.iter().any(|e| e.name == f[0]) {
+        if f[3] != "fork" || list.iter().any(|e| e.name == f[0]) {
             continue;
         }
+        let nv = *fork_script.get_or_insert_with(|| leak(nv_script.clone()));
         let (name, dir, base) = (leak(f[0].to_string()), f[1].to_string(), f[4].to_string());
         let (b, d) = (leak(base.clone()), leak(dir.clone()));
         let play: &'static [&'static str] = Box::leak(vec!["-Seconds", "0", "-Base", b, "-Repo", d].into_boxed_slice());
@@ -362,6 +369,14 @@ fn sync_engines(work: &FsPath) {
             runs: (Some(leak(format!("{base}\\runs"))), "run-"),
             git_head: leak(format!("{dir}\\.git\\HEAD")),
         })));
+        changed = true;
+    }
+    // the placeholder goes once a real build is there (it was first, so the pick moves to that build)
+    if changed && list.len() > 1 {
+        list.retain(|e| e.name != NO_BUILD.name);
+    }
+    if list.is_empty() {
+        list.push(&NO_BUILD);
     }
 }
 /// Where the game is (chosen at first start); every build reads it, none writes to it.
@@ -467,6 +482,9 @@ fn load_news(work: &FsPath, name: &str) -> Vec<(String, String)> {
 }
 /// The line under the build's name on HOME: what is going on, in plain words.
 fn home_line(st: &Status) -> String {
+    if engines().get(st.engine).is_some_and(|e| e.play.0.is_empty()) {
+        return "Nothing installed yet. Go to BUILDS and add one with its GitHub link.".into();
+    }
     if st.game {
         return "Playing now. The numbers below update every couple of seconds.".into();
     }
@@ -1020,6 +1038,9 @@ struct SettingsUi {
     news_anim: f32,
     news_idx: usize,
     news_lines: Vec<(String, String)>,
+    /// What building needs and this PC lacks, and whether INSTALL TOOLS is running.
+    tools_missing: Vec<&'static str>,
+    tools_busy: bool,
     /// ADD A BUILD panel: open, slide, the link being typed.
     add_open: bool,
     add_anim: f32,
@@ -1033,6 +1054,26 @@ struct SettingsUi {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unpack_writes_missing_updates_own_keeps_hand_edits() {
+        let dir = std::env::temp_dir().join(format!("mk-unpack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        unpack_scripts(&dir);
+        for (n, b) in EMBEDDED {
+            assert_eq!(std::fs::read(dir.join(n)).unwrap(), b);
+        }
+        // one it wrote, now older: updated; one edited by hand: kept
+        let (n0, b0) = EMBEDDED[0];
+        std::fs::write(dir.join(n0), b"old").unwrap();
+        std::fs::write(dir.join("launcher-scripts.txt"), format!("{n0}|{:016x}\n", fnv(b"old"))).unwrap();
+        let (n1, _) = EMBEDDED[1];
+        std::fs::write(dir.join(n1), b"mine").unwrap();
+        unpack_scripts(&dir);
+        assert_eq!(std::fs::read(dir.join(n0)).unwrap(), b0);
+        assert_eq!(std::fs::read(dir.join(n1)).unwrap(), b"mine");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(title_case("VISUAL STUDIO BUILD TOOLS"), "Visual Studio Build Tools");
+    }
     #[test]
     fn launcher_prefs_default_and_parse() {
         assert_eq!(parse_prefs(""), LauncherPrefs { close_to_tray: true, hide_playing: true, told: false });
@@ -1708,16 +1749,23 @@ impl Renderer {
         let mcol = if bad { c(220.0 * a, 255, 140, 146) } else { c(190.0 * a, 196, 192, 214) };
         draw_shape(pm, &ms, ix, fy + fh + 24.0, &solid(mcol), ts);
 
-        // what happens next, in short
+        // what happens next, in short (or what this PC still needs first)
+        let need = !set.tools_missing.is_empty();
         let mut yy = fy + fh + 70.0;
-        let hd = self.text.shape(F::Bold, "WHAT HAPPENS", 10.0, 2.4);
+        let hd = self.text.shape(F::Bold, if need { "THIS PC NEEDS FIRST" } else { "WHAT HAPPENS" }, 10.0, 2.4);
         draw_shape(pm, &hd, ix, yy, &solid(cg(200.0 * a, GOLD)), ts);
         yy += 10.0;
-        for l in [
-            "It gets its own folder in Repos, with a copy of your saves.",
-            "It is built from its source code. That takes 10 to 20 minutes.",
-            "Its card shows the progress. Your game files are never changed.",
-        ] {
+        let missing = format!("Missing: {}.", set.tools_missing.iter().map(|m| title_case(m)).collect::<Vec<_>>().join(", "));
+        let lines: Vec<&str> = if need {
+            vec![missing.as_str(), "INSTALL TOOLS gets them with winget, Windows' own installer.", "It takes 10 to 30 minutes. Windows may ask for admin."]
+        } else {
+            vec![
+                "It gets its own folder in Repos, with a copy of your saves.",
+                "It is built from its source code. That takes 10 to 20 minutes.",
+                "Its card shows the progress. Your game files are never changed.",
+            ]
+        };
+        for l in lines {
             yy += 26.0;
             fill(pm, PathBuilder::from_circle(ix + 4.0, yy - 4.5, 2.5), &solid(cg(200.0 * a, GOLD)), ts);
             let s = self.text.shape(F::Ui, l, 13.0, 0.1);
@@ -1727,7 +1775,11 @@ impl Renderer {
         let by = 548.0;
         let bw = (iw - 12.0) / 2.0;
         let busy = st.adding.as_ref().is_some_and(|r| repo_busy(&r.state)) || st.repos.iter().any(|r| repo_busy(&r.state));
-        self.button_gold(pm, ts, "add_go", ix, by, bw, 38.0, "ADD BUILD", link.is_some() && !busy, hover, a);
+        if need {
+            self.button_gold(pm, ts, "add_setup", ix, by, bw, 38.0, if set.tools_busy { "INSTALLING..." } else { "INSTALL TOOLS" }, !set.tools_busy, hover, a);
+        } else {
+            self.button_gold(pm, ts, "add_go", ix, by, bw, 38.0, "ADD BUILD", link.is_some() && !busy, hover, a);
+        }
         self.button_ghost(pm, ts, "add_cancel", ix + bw + 12.0, by, bw, 38.0, "CANCEL", true, hover, a);
     }
 
@@ -2412,12 +2464,16 @@ fn round_corners(window: &Window) {
 fn find_root() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         for dir in exe.ancestors() {
-            if dir.join("work").join("launch-protected-xcl.ps1").exists() {
+            if dir.join("work").join("mk-repos.ps1").exists() {
                 return dir.to_path_buf();
             }
         }
+        // no work folder found: the exe's own folder
+        if let Some(dir) = exe.parent() {
+            return dir.to_path_buf();
+        }
     }
-    PathBuf::from(r"D:\Leonida-AI-Handoff")
+    PathBuf::from(".")
 }
 /// Runs a work\ script. `hidden`: no console window at all (PLAY: the game's own
 /// window is what the player sees). Otherwise a console that closes when the script
@@ -2445,6 +2501,77 @@ fn build_tag(work: &FsPath, e: &Engine) -> String {
         .map(|s| s.trim().rsplit('/').next().unwrap_or("").to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "local".into())
+}
+
+// ---------------------------------------------------------------- scripts carried in the exe
+/// The scripts the launcher runs, built into the exe so the exe alone is a full install.
+const EMBEDDED: [(&str, &[u8]); 3] = [
+    ("mk-repos.ps1", include_bytes!("../embed/mk-repos.ps1")),
+    ("launch-vibr.ps1", include_bytes!("../embed/launch-vibr.ps1")),
+    ("launch-victorynvidia.ps1", include_bytes!("../embed/launch-victorynvidia.ps1")),
+];
+fn fnv(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ *x as u64).wrapping_mul(0x0100_0000_01b3))
+}
+/// Writes the scripts into <root>\work when they are missing (a fresh download), and updates the
+/// ones this exe wrote before. One changed by hand, or never written by the exe, is left alone.
+/// What was written is kept in work\launcher-scripts.txt (name|hash).
+fn unpack_scripts(work: &FsPath) {
+    let _ = std::fs::create_dir_all(work);
+    let rec_path = work.join("launcher-scripts.txt");
+    let mut rec: HashMap<String, u64> = std::fs::read_to_string(&rec_path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once('|').and_then(|(n, h)| u64::from_str_radix(h.trim(), 16).ok().map(|h| (n.trim().to_string(), h))))
+        .collect();
+    let mut wrote = false;
+    for (name, bytes) in EMBEDDED {
+        let path = work.join(name);
+        let want = fnv(bytes);
+        let write = match std::fs::read(&path) {
+            Err(_) => true,
+            Ok(now) => {
+                let h = fnv(&now);
+                h != want && rec.get(name) == Some(&h)
+            }
+        };
+        if write && std::fs::write(&path, bytes).is_ok() {
+            rec.insert(name.to_string(), want);
+            wrote = true;
+        }
+    }
+    if wrote {
+        let mut lines: Vec<String> = rec.iter().map(|(n, h)| format!("{n}|{h:016x}")).collect();
+        lines.sort();
+        let _ = std::fs::write(&rec_path, lines.join("\n") + "\n");
+    }
+}
+
+/// What building a build needs that this PC lacks: "GIT", "RUST", "VISUAL STUDIO BUILD TOOLS".
+/// Looks where the installers put them, since the PATH this launcher started with is older.
+fn missing_tools(work: &FsPath) -> Vec<&'static str> {
+    let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    let on_path = |exe: &str| dirs.iter().any(|d| d.join(exe).is_file());
+    let pf: Vec<PathBuf> = ["ProgramFiles", "ProgramFiles(x86)"].iter().filter_map(|k| env(k)).collect();
+    let mut miss = Vec::new();
+    if !on_path("git.exe") && !pf.iter().any(|p| p.join("Git").join("cmd").join("git.exe").is_file()) {
+        miss.push("GIT");
+    }
+    let cargo_home = env("USERPROFILE").map(|h| h.join(".cargo").join("bin").join("cargo.exe"));
+    if !work.join("victory-env").join("cargo").join("bin").join("cargo.exe").is_file() && !on_path("cargo.exe") && !cargo_home.is_some_and(|c| c.is_file()) {
+        miss.push("RUST");
+    }
+    // ...\Microsoft Visual Studio\<year>\<edition>\VC\Tools\MSVC
+    let has_vc = pf.iter().any(|p| {
+        std::fs::read_dir(p.join("Microsoft Visual Studio")).into_iter().flatten().flatten().any(|year| {
+            std::fs::read_dir(year.path()).into_iter().flatten().flatten().any(|ed| ed.path().join("VC").join("Tools").join("MSVC").is_dir())
+        })
+    });
+    if !work.join("toolchain").join("msvc").is_dir() && !has_vc {
+        miss.push("VISUAL STUDIO BUILD TOOLS");
+    }
+    miss
 }
 
 // ---------------------------------------------------------------- launcher prefs (this PC)
@@ -2642,6 +2769,8 @@ struct App {
     /// Launcher time of the last REPOS check, the game-folder picker being open, its last look.
     last_check: f32,
     picker: Option<std::process::Child>,
+    /// INSTALL TOOLS (mk-repos.ps1 -Setup) while it runs.
+    setup: Option<std::process::Child>,
     /// Controller: in use (focus ring shown), focused control, which pad, last buttons, next scan / repeat.
     pad_mode: bool,
     focus: Option<&'static str>,
@@ -2744,6 +2873,12 @@ impl App {
         let st = self.status.lock().unwrap().clone();
         // a second action to run after this one (WHAT'S NEW > UPDATE NOW, HOME > REBUILD)
         let mut follow: Option<&'static str> = None;
+        if matches!(id, "play" | "preload" | "build") && eng.play.0.is_empty() {
+            // nothing installed yet (a fresh download): ADD A BUILD is on the BUILDS page
+            r.toast("ADD A BUILD FIRST", t);
+            self.settings.page = 1;
+            return;
+        }
         match id {
             "close" => {
                 if self.settings.l_saved.close_to_tray && self.tray.is_some() && self.snapshot.is_none() {
@@ -2824,7 +2959,15 @@ impl App {
                 run_script(&work, "mk-repos.ps1", &["-Check"], true);
                 r.toast("CHECKING FOR UPDATES", t);
             }
+            "add_setup" => {
+                if self.setup.is_none() {
+                    self.setup = run_script(&work, "mk-repos.ps1", &["-Setup"], false);
+                    self.settings.tools_busy = self.setup.is_some();
+                    r.toast(if self.setup.is_some() { "INSTALLING BUILD TOOLS" } else { "SETUP SCRIPT NOT FOUND" }, t);
+                }
+            }
             "repo_add" => {
+                self.settings.tools_missing = missing_tools(&work);
                 // open the link box, already filled in if a GitHub link is copied
                 let clip = clipboard_text();
                 self.settings.add_text = if repo_link(&clip).is_some() { clip.trim().to_string() } else { String::new() };
@@ -2950,6 +3093,17 @@ impl App {
         if st.engine != ei {
             // The status thread has not looked at the newly selected engine yet.
             st = Status { engine: ei, ready: st.ready, drives: st.drives, repos: st.repos, adding: st.adding, lasts: st.lasts, any_game: st.any_game, ..Status::default() };
+        }
+        // INSTALL TOOLS: when its window closes, look again at what is there.
+        if let Some(child) = self.setup.as_mut() {
+            if let Ok(Some(_)) = child.try_wait() {
+                self.setup = None;
+                self.settings.tools_busy = false;
+                self.settings.tools_missing = missing_tools(&self.work);
+                if self.settings.tools_missing.is_empty() {
+                    r.toast("BUILD TOOLS READY", t);
+                }
+            }
         }
         // The game-folder picker: when it closes, look once at what was chosen.
         if let Some(child) = self.picker.as_mut() {
@@ -3370,6 +3524,7 @@ fn main() {
         return;
     }
     let work = root.join("work");
+    unpack_scripts(&work);
     let status = Arc::new(Mutex::new(Status::default()));
     sync_engines(&work);
     let engine = Arc::new(AtomicUsize::new(load_engine(&work)));
@@ -3397,6 +3552,8 @@ fn main() {
         page: if args.iter().any(|a| a == "--open-repos" || a == "--builds") { 1 } else { 0 },
         page_anim: if args.iter().any(|a| a == "--open-repos" || a == "--builds") { 1.0 } else { 0.0 },
         need_game: !game_folder_ok() || args.iter().any(|a| a == "--first-run"),
+        tools_missing: missing_tools(&work),
+        tools_busy: false,
     };
     // Look for updates once at every start (fetch only; nothing is changed until UPDATE is pressed).
     if snapshot.is_none() {
@@ -3407,6 +3564,7 @@ fn main() {
     let mut app = App {
         last_check: 0.0,
         picker: None,
+        setup: None,
         pad_mode: args.iter().any(|a| a == "--pad"),
         focus: None,
         pad_idx: None,

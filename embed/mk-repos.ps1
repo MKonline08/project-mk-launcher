@@ -5,10 +5,11 @@
 #   -Add <github url>  download a VIctory fork's source, give it its own folder (with a copy of the saves), build it
 #   -AddFromClipboard  the same with a link copied to the clipboard
 #   -PickGame          ask for the game folder (first start) and save it for every build
+#   -Setup             install what building needs and this PC lacks (Git, Rust, Visual Studio Build Tools) with winget
 # Status per build: work\repo-status\<name>.txt = "state|new changes|head|note|pid"; logs in work\repo-logs.
 # New builds go in <root>\Repos\<owner>-<repo>: src (the code) plus their own data, cache and runs.
 # Never writes to the game folder. No prebuilt exes are downloaded.
-param([switch]$Check, [string]$Update = '', [string]$Build = '', [string]$Add = '', [switch]$AddFromClipboard, [switch]$PickGame)
+param([switch]$Check, [string]$Update = '', [string]$Build = '', [string]$Add = '', [switch]$AddFromClipboard, [switch]$PickGame, [switch]$Setup)
 $ErrorActionPreference = 'Continue'
 $work = $PSScriptRoot
 $config = Join-Path $work 'launcher-repos.txt'
@@ -23,9 +24,56 @@ $git = 'git'
 $env:GIT_TERMINAL_PROMPT = '0'
 $env:GCM_INTERACTIVE = 'never'
 $gitQuiet = @('-c', 'credential.helper=', '-c', 'core.askPass=')
+$script:noRust = $false
+$needRust = 'needs Rust (rustup.rs) and Visual Studio Build Tools to build'
 
 # Text files the launcher reads are written without a byte order mark.
 function Write-Text($path, $text) { [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding $false)) }
+
+# Tools installed since the launcher started are on the saved PATH, not on the one it handed down.
+$env:PATH = (@([Environment]::GetEnvironmentVariable('Path', 'Machine'), [Environment]::GetEnvironmentVariable('Path', 'User'),
+    (Join-Path $env:USERPROFILE '.cargo\bin'), (Join-Path $env:ProgramFiles 'Git\cmd'), $env:PATH) | Where-Object { $_ }) -join ';'
+
+# What building needs that this PC lacks (a toolchain kept in work\ counts as having it).
+function Get-MissingTools {
+    $miss = @()
+    if (-not (Get-Command git -ErrorAction SilentlyContinue)) { $miss += 'git' }
+    if (-not (Test-Path -LiteralPath (Join-Path $work 'victory-env\cargo\bin\cargo.exe')) -and -not (Get-Command cargo -ErrorAction SilentlyContinue)) { $miss += 'rust' }
+    $vc = @(${env:ProgramFiles(x86)}, $env:ProgramFiles) | Where-Object { $_ } | ForEach-Object {
+        Get-ChildItem -Path (Join-Path $_ 'Microsoft Visual Studio\*\*\VC\Tools\MSVC') -Directory -ErrorAction SilentlyContinue }
+    if (-not (Test-Path -LiteralPath (Join-Path $work 'toolchain\msvc')) -and -not $vc) { $miss += 'buildtools' }
+    $miss
+}
+
+if ($Setup) {
+    $host.UI.RawUI.WindowTitle = 'Project MK: installing build tools'
+    $miss = @(Get-MissingTools)
+    if (-not $miss) { Write-Host 'This PC already has everything building needs.'; Start-Sleep 4; exit 0 }
+    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+        Write-Host 'winget is missing. Install "App Installer" from the Microsoft Store, then press INSTALL TOOLS again.'
+        Read-Host 'Press Enter to close'; exit 1
+    }
+    $pkgs = @{
+        git        = @('Git.Git', @())
+        rust       = @('Rustlang.Rustup', @())
+        buildtools = @('Microsoft.VisualStudio.2022.BuildTools', @('--override', '--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'))
+    }
+    Write-Host "Installing: $($miss -join ', '). This can take 10 to 30 minutes; Windows may ask for admin."
+    foreach ($m in $miss) {
+        $id, $more = $pkgs[$m]
+        Write-Host ''
+        Write-Host "=== $id"
+        winget install --id $id --exact --silent --accept-source-agreements --accept-package-agreements @more
+    }
+    $env:PATH = (@([Environment]::GetEnvironmentVariable('Path', 'Machine'), [Environment]::GetEnvironmentVariable('Path', 'User'), (Join-Path $env:USERPROFILE '.cargo\bin'), $env:PATH) | Where-Object { $_ }) -join ';'
+    if ('rust' -in $miss -and (Get-Command rustup -ErrorAction SilentlyContinue)) { rustup default stable-x86_64-pc-windows-msvc }
+    $left = @(Get-MissingTools)
+    Write-Host ''
+    if ($left) { Write-Host "Still missing: $($left -join ', '). Restart the PC and press INSTALL TOOLS again." }
+    else { Write-Host 'Done. Go back to the launcher and add a build.' }
+    Read-Host 'Press Enter to close'
+    exit 0
+}
 
 if ($PickGame) {
     Add-Type -AssemblyName System.Windows.Forms
@@ -91,6 +139,13 @@ function Test-GameRunning($r) {
 function Use-Toolchain($tmp) {
     $tc = Join-Path $work 'toolchain'
     $msvc = Join-Path $tc 'msvc'
+    [void][IO.Directory]::CreateDirectory($tmp)
+    $env:TEMP = $env:TMP = $tmp
+    if (-not (Test-Path -LiteralPath (Join-Path $work 'victory-env\cargo\bin\cargo.exe'))) {
+        # No toolchain kept next to the launcher: the PC's own Rust (rustup.rs) and Visual Studio Build Tools.
+        return [bool](Get-Command cargo -ErrorAction SilentlyContinue)
+    }
+    if (-not (Test-Path -LiteralPath $msvc)) { return $true }
     $vc = Get-ChildItem -LiteralPath (Join-Path $msvc 'VC/Tools/MSVC') -Directory | Sort-Object Name -Descending | Select-Object -First 1
     $sdkRoot = Join-Path $msvc 'Windows Kits/10'
     $sdk = Get-ChildItem -LiteralPath (Join-Path $sdkRoot 'Lib') -Directory | Sort-Object Name -Descending | Select-Object -First 1
@@ -108,12 +163,15 @@ function Use-Toolchain($tmp) {
     $env:RUSTUP_HOME = "$ve/rustup"
     $env:PATH = "$ve/cargo/bin;$env:PATH"
     $env:RUSTUP_TOOLCHAIN = '1.98.1-x86_64-pc-windows-msvc'
-    [void][IO.Directory]::CreateDirectory($tmp)
-    $env:TEMP = $env:TMP = $tmp
+    $true
 }
 function Invoke-Build($r, $log) {
     Set-State $r.Name 'BUILDING' 0 'building from source, 10 to 20 minutes'
-    Use-Toolchain (Join-Path (Split-Path $r.Dir -Parent) 'tmp')
+    if (-not (Use-Toolchain (Join-Path (Split-Path $r.Dir -Parent) 'tmp'))) {
+        "=== no Rust found: install it from https://rustup.rs and Visual Studio Build Tools (C++)" | Add-Content -LiteralPath $log
+        $script:noRust = $true
+        return $false
+    }
     Push-Location -LiteralPath $r.Dir
     "=== cargo build --release --locked -p victory  $(Get-Date)" | Add-Content -LiteralPath $log
     cargo build --release --locked -p victory 2>&1 | ForEach-Object { "$_" } | Add-Content -LiteralPath $log
@@ -221,7 +279,7 @@ try {
             # Build failed: go back to the version that built, so the code and the exe match again.
             & $git -C $r.Dir reset --keep $old 2>&1 | Add-Content -LiteralPath $log
             Set-State $r.Name 'FAILED' 0 'build failed, kept the old version'
-        } else { Set-State $r.Name 'FAILED' 0 'build failed, see repo-logs' }
+        } else { Set-State $r.Name 'FAILED' 0 $(if ($script:noRust) { $needRust } else { 'build failed, see repo-logs' }) }
         exit 1
     }
 
@@ -232,6 +290,10 @@ try {
             exit 1
         }
         $owner = $Matches[1]; $repoName = $Matches[2]
+        if ('git' -in @(Get-MissingTools)) {
+            Write-Text $addFile "FAILED|0||needs Git: press INSTALL TOOLS in ADD A BUILD|$PID"
+            exit 1
+        }
         $name = $repoName.ToUpper() + ' (' + $owner + ')'
         if (Get-Repos | Where-Object { $_.Name -eq $name }) {
             Write-Text $addFile "FAILED|0||$name is already added|$PID"
@@ -250,6 +312,13 @@ try {
             exit 1
         }
         $branch = (& $git -C $dir rev-parse --abbrev-ref HEAD).Trim()
+        # NVIDIA's DLSS files, through the build's own script (from NVIDIA's GitHub; without them it still runs).
+        $sdk = Join-Path $dir 'scripts\get-nvidia-sdks.ps1'
+        if (Test-Path -LiteralPath $sdk) {
+            Write-Text $addFile "ADDING|0||getting NVIDIA's DLSS files|$PID"
+            "=== get-nvidia-sdks.ps1  $(Get-Date)" | Add-Content -LiteralPath $log
+            powershell -NoProfile -ExecutionPolicy Bypass -File $sdk *>&1 | ForEach-Object { "$_" } | Add-Content -LiteralPath $log
+        }
         # Its own data folder, starting with a copy of the NVIDIA build's saves and game settings.
         $nvRow = Get-Repos | Where-Object Kind -eq 'nvidia' | Select-Object -First 1
         if ($nvRow -and $nvRow.Base) {
@@ -268,7 +337,7 @@ try {
         Remove-Item -LiteralPath $addFile -Force -ErrorAction SilentlyContinue
         $r = Get-Repos | Where-Object Name -eq $name
         if (Invoke-Build $r $log) { Set-State $name 'OK' 0 'added and built, pick its card to play it' }
-        else { Set-State $name 'FAILED' 0 'added, but the build failed, see repo-logs' }
+        else { Set-State $name 'FAILED' 0 $(if ($script:noRust) { $needRust } else { 'added, but the build failed, see repo-logs' }) }
     }
 }
 finally {
