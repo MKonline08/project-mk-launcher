@@ -1,6 +1,3 @@
-> [!IMPORTANT]
-> **You need your own game files.** Project MK does not include, download or share any game files. On first start you point it at your own copy of the game, which it only reads and never changes.
-
 <div align="center">
 
 <img src="docs/banner.png" alt="Project MK Launcher" width="100%">
