@@ -1,4 +1,4 @@
-﻿# Project MK Launcher: check, update and add game builds. Everything is built from source here.
+# Project MK Launcher: check, update and add game builds. Everything is built from source here.
 #   -Check             fetch every build in launcher-repos.txt and count the new changes
 #   -Update <name>     back up victory.exe, merge the new changes, rebuild (goes back if the build fails)
 #   -Build <name>      rebuild only
@@ -172,7 +172,7 @@ if ($PickBuildsFolder) {
 if ($AddFromClipboard) { $Add = (Get-Clipboard -Raw); if (-not $Add) { $Add = 'none' } }
 
 if (-not (Test-Path -LiteralPath $config)) {
-    $rows = @('# name|repo folder|update from|kind|data folder (kind: vibr, nvidia or fork)')
+    $rows = @('# name|repo folder|update from|kind|data folder (kind: vibr, nvidia, fork or leonida)')
     $vibr = Join-Path $work 'VI-BR-PORT'
     if (Test-Path -LiteralPath (Join-Path $vibr '.git')) { $rows += "VI-BR-PORT|$vibr|origin/main|vibr|" }
     foreach ($nvb in @((Join-Path $reposRoot 'VICTORY-NVIDIA'), 'D:\VictoryNvidia-Source', 'C:\VictoryNvidia-Source')) {
@@ -210,10 +210,12 @@ function Get-NewCount($r) {
     if ($LASTEXITCODE -ne 0) { return -1 }
     [int]$n
 }
+# The game's exe: VIctory builds' target\release\victory.exe, Leonida builds' d3d12\target\diag\leonida.exe.
+function Get-GameExe($r) { if ($r.Kind -eq 'leonida') { Join-Path $r.Dir 'd3d12\target\diag\leonida.exe' } else { Join-Path $r.Dir 'target\release\victory.exe' } }
 function Test-GameRunning($r) {
     $dir = $r.Dir.TrimEnd('\').ToLower() + '\'
     # A game started as administrator hides its path: count it as running to be safe.
-    [bool](Get-Process victory -ErrorAction SilentlyContinue | Where-Object { -not $_.Path -or $_.Path.ToLower().StartsWith($dir) })
+    [bool](Get-Process victory, leonida, leonida_sm -ErrorAction SilentlyContinue | Where-Object { -not $_.Path -or $_.Path.ToLower().StartsWith($dir) })
 }
 function Use-Toolchain($tmp) {
     $tc = Join-Path $work 'toolchain'
@@ -250,6 +252,14 @@ function Invoke-Build($r, $log) {
         "=== no Rust found: install it from https://rustup.rs and Visual Studio Build Tools (C++)" | Add-Content -LiteralPath $log
         $script:noRust = $true
         return $false
+    }
+    if ($r.Kind -eq 'leonida') {
+        # Leonida builds: the repo's own build script (d3d12\scripts\build-nvidia.ps1: the diag profile, with DLSS when
+        # NVIDIA's SDK files are in d3d12\nvidia-sdk), with the toolchain set up above.
+        "=== d3d12\scripts\build-nvidia.ps1  $(Get-Date)" | Add-Content -LiteralPath $log
+        $ErrorActionPreference = 'Continue'
+        & (Join-Path $r.Dir 'd3d12\scripts\build-nvidia.ps1') *>&1 | ForEach-Object { "$_" } | Add-Content -LiteralPath $log
+        return (Test-Path -LiteralPath (Get-GameExe $r)) -and $LASTEXITCODE -eq 0
     }
     Push-Location -LiteralPath $r.Dir
     "=== cargo build --release --locked -p victory  $(Get-Date)" | Add-Content -LiteralPath $log
@@ -371,7 +381,7 @@ $dlssDlls = 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss.dll', 'sl.dlss_g.dll'
 function Test-DlssDir($bin) { [bool]($bin -and (Test-Path -LiteralPath (Join-Path $bin 'sl.interposer.dll'))) }
 function Find-DlssDir($r) {
     $c = @()
-    if ($r) { $c += Join-Path $r.Dir 'nvidia-sdk\Streamline\bin\x64'; if ($r.Base) { $c += Join-Path $r.Base 'nvidia-sdk\Streamline\bin\x64' } }
+    if ($r) { $c += Join-Path $r.Dir 'nvidia-sdk\Streamline\bin\x64'; $c += Join-Path $r.Dir 'd3d12\nvidia-sdk\Streamline\bin\x64'; if ($r.Base) { $c += Join-Path $r.Base 'nvidia-sdk\Streamline\bin\x64' } }
     $c += Join-Path $sharedSdk 'Streamline\bin\x64'
     foreach ($o in Get-Repos) { $c += Join-Path $o.Dir 'nvidia-sdk\Streamline\bin\x64' }
     $c | Where-Object { Test-DlssDir $_ } | Select-Object -First 1
@@ -396,13 +406,19 @@ function Test-DlssSupport($r) {
 }
 function Get-Driver { (Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Sort-Object { $_.Name -notmatch 'NVIDIA' } | Select-Object -First 1).DriverVersion }
 function Write-Caps($r) {
-    $exe = Join-Path $r.Dir 'target\release\victory.exe'
+    $exe = Get-GameExe $r
     $file = Join-Path $statusDir "$($r.Name).caps.txt"
     $stamp = if (Test-Path -LiteralPath $exe) { (Get-Item -LiteralPath $exe).LastWriteTimeUtc.Ticks } else { 0 }
     $old = @{}
     if (Test-Path -LiteralPath $file) { foreach ($l in [IO.File]::ReadAllLines($file)) { if ($l -match '^(\w+)=(.*)$') { $old[$Matches[1]] = $Matches[2] } } }
     # asked again only when the exe changed (an update or rebuild)
     if ($old['exe'] -eq "$stamp" -and $old['preload'] -and $old['preload'] -ne 'unknown') { $kind = $old['preload']; $dlss = $old['dlss'] }
+    elseif ($r.Kind -eq 'leonida') {
+        # it translates its shaders by itself at every start; DLSS when it was built with it
+        $kind = if (Test-Path -LiteralPath $exe) { 'auto' } else { 'unknown' }
+        $bw = Join-Path (Split-Path $exe) 'built-with.txt'
+        $dlss = if ((Test-Path -LiteralPath $bw) -and ([IO.File]::ReadAllText($bw) -match 'dlss')) { '1' } else { '0' }
+    }
     else { $kind = Get-PreloadKind (Get-VictoryCommands $exe); $dlss = if (Test-DlssSupport $r) { '1' } else { '0' } }
     Write-Text $file "preload=$kind`r`ndlss=$dlss`r`ndlssdir=$(Find-DlssDir $r)`r`nexe=$stamp`r`n"
 }
@@ -554,7 +570,7 @@ try {
         $log = Join-Path $logDir ("$($r.Name)-" + (Get-Date -Format yyyyMMdd-HHmmss) + '.log')
         if (Test-GameRunning $r) { Set-State $r.Name 'FAILED' 0 'close the game first'; exit 1 }
         $old = (& $git -C $r.Dir rev-parse HEAD).Trim()
-        $exe = Join-Path $r.Dir 'target\release\victory.exe'
+        $exe = Get-GameExe $r
         # The saves are zipped first, so a bad update can never cost progress.
         $bk = Backup-Saves $r $(if ($Update) { 'before-update' } else { 'before-rebuild' })
         if ($bk) { "saves backed up: $bk" | Add-Content -LiteralPath $log }
@@ -567,7 +583,7 @@ try {
             if ($n -lt 0) { Set-State $r.Name 'FAILED' 0 "branch $($r.Ref) not found"; exit 1 }
             if ($n -eq 0) { Set-State $r.Name 'OK' 0 'already up to date'; exit 0 }
             if (Test-Path -LiteralPath $exe) {
-                $bk = Join-Path $r.Dir ('target\release\backup-' + $old.Substring(0, 7))
+                $bk = Join-Path (Split-Path $exe) ('backup-' + $old.Substring(0, 7))
                 [void][IO.Directory]::CreateDirectory($bk)
                 Copy-Item -Force -LiteralPath $exe -Destination $bk
                 "backup: $bk" | Add-Content -LiteralPath $log
@@ -696,7 +712,7 @@ try {
         Set-State $r.Name 'DELETING' 0 'backing up its saves, then deleting'
         $bk = Backup-Saves $r 'before-delete'
         # only a folder the launcher made is deleted; any other build is just taken off the list
-        $folder = if ($r.Kind -eq 'fork') { $r.Base } else { '' }
+        $folder = if ($r.Kind -in 'fork', 'leonida') { $r.Base } else { '' }
         $script:busy = $null
         Remove-Row $r.Name
         $lock.Dispose(); $lock = $null
@@ -740,21 +756,23 @@ try {
         if ((Test-Path -LiteralPath $base) -and $base.StartsWith($reposRoot)) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue }
         [void][IO.Directory]::CreateDirectory($base)
         & $git @gitQuiet clone --quiet "https://github.com/$owner/$repoName.git" $dir 2>&1 | Add-Content -LiteralPath $log
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $dir 'Cargo.toml'))) {
+        # A Leonida build (ProjectLeonida/mandy and forks): the D3D12 runtime in d3d12\, started by scripts\play-d3d12.ps1.
+        $leonida = (Test-Path -LiteralPath (Join-Path $dir 'd3d12\Cargo.toml')) -and (Test-Path -LiteralPath (Join-Path $dir 'scripts\play-d3d12.ps1'))
+        if ($LASTEXITCODE -ne 0 -or -not ($leonida -or (Test-Path -LiteralPath (Join-Path $dir 'Cargo.toml')))) {
             Write-Text $addFile "FAILED|0||could not download it, or it is not a VIctory build|$PID"
             exit 1
         }
         # A VIctory build has the victory app (cargo build -p victory); anything else cannot run the game.
         $app = Get-ChildItem -LiteralPath $dir -Filter Cargo.toml -Recurse -Depth 3 -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -notmatch '\\target\\' -and (Select-String -LiteralPath $_.FullName -Pattern '^\s*name\s*=\s*"victory"\s*$' -Quiet) }
-        if (-not $app) {
+        if (-not $app -and -not $leonida) {
             if (Test-OwnFolder $base) { Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue }
             Write-Text $addFile "FAILED|0||$owner/$repoName is not a VIctory build (it has no victory app)|$PID"
             exit 1
         }
         $branch = (& $git -C $dir rev-parse --abbrev-ref HEAD).Trim()
         # NVIDIA's DLSS files, through the build's own script (from NVIDIA's GitHub; without them it still runs).
-        $sdk = Join-Path $dir 'scripts\get-nvidia-sdks.ps1'
+        $sdk = Join-Path $dir $(if ($leonida) { 'd3d12\scripts\get-nvidia-sdks.ps1' } else { 'scripts\get-nvidia-sdks.ps1' })
         if (Test-Path -LiteralPath $sdk) {
             Write-Text $addFile "ADDING|0||getting NVIDIA's DLSS files|$PID"
             "=== get-nvidia-sdks.ps1  $(Get-Date)" | Add-Content -LiteralPath $log
@@ -778,7 +796,7 @@ try {
                 }
             }
         }
-        [IO.File]::AppendAllText($config, "$name|$dir|origin/$branch|fork|$base`r`n", (New-Object Text.UTF8Encoding $false))
+        [IO.File]::AppendAllText($config, "$name|$dir|origin/$branch|$(if ($leonida) { 'leonida' } else { 'fork' })|$base`r`n", (New-Object Text.UTF8Encoding $false))
         Remove-Item -LiteralPath $addFile -Force -ErrorAction SilentlyContinue
         $r = Get-Repos | Where-Object Name -eq $name
         if (Invoke-Build $r $log) { Complete-Build $r $log; Set-State $name 'OK' 0 'added and built, pick its card to play it' }

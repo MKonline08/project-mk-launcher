@@ -369,10 +369,11 @@ fn sync_engines(work: &FsPath) {
     }
     let mut fork_script: Option<&'static str> = None;
     for f in &rows {
-        if f[3] != "fork" || list.iter().any(|e| e.name == f[0]) {
+        if (f[3] != "fork" && f[3] != "leonida") || list.iter().any(|e| e.name == f[0]) {
             continue;
         }
-        let nv = *fork_script.get_or_insert_with(|| leak(nv_script.clone()));
+        // Leonida builds (ProjectLeonida/mandy and forks) run through work\launch-leonida.ps1, VIctory forks the NVIDIA script
+        let nv = if f[3] == "leonida" { leak(work.join("launch-leonida.ps1").to_string_lossy().into_owned()) } else { *fork_script.get_or_insert_with(|| leak(nv_script.clone())) };
         let (name, dir, base) = (leak(f[0].to_string()), f[1].to_string(), f[4].to_string());
         let (b, d) = (leak(base.clone()), leak(dir.clone()));
         let play: &'static [&'static str] = Box::leak(vec!["-Seconds", "0", "-Base", b, "-Repo", d].into_boxed_slice());
@@ -766,6 +767,9 @@ fn read_caps(work: &FsPath, e: &Engine, driver: &str) -> BuildCaps {
     let f: Vec<&str> = state.trim_start_matches('\u{feff}').trim().split('|').collect();
     if c.preload == "none" {
         c.pre = "none";
+    } else if c.preload == "auto" {
+        // Leonida builds translate their shaders and make their pipelines by themselves at every start
+        c.pre = "auto";
     } else if f.len() >= 4 && !f[0].is_empty() {
         c.summary = f[3].trim().to_string();
         let exe_now = get("exe");
@@ -808,7 +812,15 @@ fn last_save_ago(work: &FsPath, e: &Engine) -> String {
 }
 /// What changed in each version (shown in PATCH NOTES). Releases on GitHub add theirs at every update
 /// check (work\repo-status\_launcher-notes.txt); this list covers this version even offline.
-const PATCH_NOTES: &str = "## 1.6.0
+const PATCH_NOTES: &str = "## 1.7.0
+- Leonida builds work: add github.com/ProjectLeonida/mandy (or a fork of it) in ADD A BUILD. The launcher builds it, starts it with your settings, shows it in the overlay and on its card, and closes, updates, backs up and deletes it like any build. It preloads by itself at every PLAY.
+- AMD FSR 3 frame generation for cards without DLSS frame generation (RTX 20 and 30, AMD): SETTINGS > GAME > FRAME GENERATION > FSR 3, in builds that have it. AMD's signed files are kept once for every build.
+- The overlay shows TOTAL fps with frame generation, the REAL frames the game draws, and how many frame generation adds. The average leaves out menus and loading screens.
+- SETTINGS > DISPLAY: RAY TRACING (OFF, ON, or ON RT CORES in builds that have it) and MOTION BLUR (Leonida builds).
+- F8 in game: a mouse menu for builds that turn keyboard and mouse into a pad (mouse speed, invert, mouse look on or off). Better default keys and a slower mouse for those builds.
+- The mouse stays on the game's screen in full screen: no more drifting onto a second monitor or into a desktop menu bar at the top edge. It is let go as soon as the game shows a cursor, loses focus or ends.
+- Fixed: the overlay flickering, and an average that counted menu fps.
+## 1.6.0
 - PERFORMANCE OVERLAY for every build (SETTINGS > OVERLAY: FPS or DETAILED). Shows fps, including frame generation, plus frame time, CPU vs GPU time, game RAM, paging, video memory, pipelines being made, and warnings. Ctrl+Shift+F10 hides or shows it in game.
 - Every run writes perf.csv in its run folder, one row every 1.5 s, so builds and settings can be compared.
 - CLOSE GAME takes one press. It closes the game the way its own X does, so it can finish a save, and forces it if it hangs.
@@ -892,6 +904,10 @@ struct Perf {
     being_made: u32,
     /// frame generation: frames shown per frame drawn (0: off), DLSS mode and console, from the run's settings
     fg_x: u32,
+    /// the frame generation is AMD's FSR 3 (not DLSS)
+    fsr: bool,
+    /// FSR 3 frame generation was asked for (it runs only in the world, not in menus or loading)
+    fsr_set: bool,
     dlss: String,
     console: String,
     /// game RAM (in RAM, GB), hard page reads per second, video memory in use and shared (GB)
@@ -1071,12 +1087,12 @@ fn close_game(force: bool) {
     }
     let wait = if force { 0 } else { 6 };
     let cmd = r#"
-$games = @(Get-CimInstance Win32_Process -Filter "Name='victory.exe'" | Where-Object { $_.CommandLine -match '\s(run|play)(\s|$)' })
+$games = @(Get-CimInstance Win32_Process -Filter "Name='victory.exe' OR Name='leonida.exe' OR Name='leonida_sm.exe'" | Where-Object { $_.CommandLine -match '\s(run|play)(\s|$)' })
 $until = (Get-Date).AddSeconds(WAIT)
 while ($games -and (Get-Process -Id $games.ProcessId -ErrorAction SilentlyContinue) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 300 }
 foreach ($g in $games) { Stop-Process -Id $g.ProcessId -Force -ErrorAction SilentlyContinue }
 # the launch scripts write how the run ended, then stop by themselves: give them a moment, then end what is left
-$scripts = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -match 'launch-(victorynvidia|vibr)\.ps1' -and $_.CommandLine -notmatch '\s-Warm(\s|$)' })
+$scripts = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $_.CommandLine -match 'launch-(victorynvidia|vibr|leonida)\.ps1' -and $_.CommandLine -notmatch '\s-Warm(\s|$)' })
 $until = (Get-Date).AddSeconds(10)
 while ($scripts -and (Get-Process -Id $scripts.ProcessId -ErrorAction SilentlyContinue) -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 300 }
 $all = @(Get-CimInstance Win32_Process)
@@ -1087,6 +1103,10 @@ foreach ($s in $scripts) { if (Get-Process -Id $s.ProcessId -ErrorAction Silentl
     let _ = std::process::Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &cmd]).creation_flags(0x0800_0000).spawn();
 }
 
+/// The game's process: victory.exe (VIctory builds), leonida.exe or its Smooth Motion copy leonida_sm.exe (Leonida builds).
+fn is_game_exe(name: &str) -> bool {
+    ["victory.exe", "leonida.exe", "leonida_sm.exe"].iter().any(|n| name.eq_ignore_ascii_case(n))
+}
 /// Parses a "victory_gpu::host: 8.6 fps, 116.0 ms/frame (...), 4023 draws/frame" line.
 fn fps_line(l: &str) -> Option<(f32, f32, u32)> {
     if !l.contains(" fps, ") {
@@ -1095,7 +1115,8 @@ fn fps_line(l: &str) -> Option<(f32, f32, u32)> {
     // Logs written with colour carry ANSI escapes ("\x1b[2m:\x1b[0m") inside the line.
     let clean = strip_ansi(l);
     let l = clean.as_str();
-    let rest = &l[l.find("victory_gpu::host: ")? + 19..];
+    // victory_gpu::host (VIctory builds) or leonida_gpu::host (Leonida builds)
+    let rest = &l[l.find("_gpu::host: ")? + 12..];
     let (fps, rest) = rest.split_once(" fps, ")?;
     let fps = fps.trim().parse::<f32>().ok()?;
     let ms = rest.split_once(" ms/frame")?.0.trim().parse::<f32>().ok()?;
@@ -1299,7 +1320,7 @@ fn status_thread(work: PathBuf, engine: Arc<AtomicUsize>, out: Arc<Mutex<Status>
             ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always).with_exe(UpdateKind::OnlyIfNotSet).with_memory(),
         );
         for p in sys.processes().values() {
-            if p.name().to_string_lossy().eq_ignore_ascii_case("victory.exe") {
+            if is_game_exe(&p.name().to_string_lossy()) {
                 if p.cmd().iter().any(|a| a == "run" || a == "play") {
                     s.any_game = true; // some build's game is running (PLAY and updates wait)
                     s.perf.pid = p.pid().as_u32();
@@ -1375,7 +1396,7 @@ fn status_thread(work: PathBuf, engine: Arc<AtomicUsize>, out: Arc<Mutex<Status>
             s.pre_note = if s.pre {
                 "RUNNING".into()
             } else {
-                match c.pre { "ok" => "DONE", "stale" => "AGAIN", "failed" => "FAILED", "none" => "CAN'T", _ => "NOT RUN" }.into()
+                match c.pre { "ok" => "DONE", "stale" => "AGAIN", "failed" => "FAILED", "none" => "CAN'T", "auto" => "AUTO", _ => "NOT RUN" }.into()
             };
             if s.pre {
                 if let Some(run) = newest(&rdir, eng.runs.1, true) {
@@ -1410,6 +1431,26 @@ fn status_thread(work: PathBuf, engine: Arc<AtomicUsize>, out: Arc<Mutex<Status>
                     let set = std::fs::read_to_string(run.join("settings.json")).unwrap_or_default();
                     let val = |k: &str| set.split(&format!("\"{k}\"")).nth(1).and_then(|r| r.split('"').nth(1)).unwrap_or("").to_string();
                     s.perf.fg_x = if val("VICTORY_FRAMEGEN") == "1" { val("VICTORY_FRAMEGEN_X").parse().unwrap_or(2) } else { 0 };
+                    // AMD FSR 3 frame generation (2x): counted as on while the build's newest count says most
+                    // presents had it ("FSR 3 frame generation: N presents with it on (...), M off"; off in menus)
+                    s.perf.fsr = false;
+                    s.perf.fsr_set = s.perf.fg_x == 0 && val("VICTORY_FSR_FRAMEGEN") == "1";
+                    if s.perf.fsr_set {
+                        if let Some(l) = tail.lines().rev().find(|l| l.contains("FSR 3 frame generation:") && l.contains("presents with it on")) {
+                            let l = strip_ansi(l);
+                            let num = |after: &str| l.split(after).nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+                            // VIctory builds: "N presents with it on (...), M off"; Leonida builds: "on=N off=M ..."
+                            let (on, off) = if l.contains(" on=") {
+                                (num(" on="), num(" off="))
+                            } else {
+                                (num("FSR 3 frame generation: "), l.rsplit("), ").next().and_then(|r| r.split_whitespace().next()).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0))
+                            };
+                            if on > off {
+                                s.perf.fg_x = 2;
+                                s.perf.fsr = true;
+                            }
+                        }
+                    }
                     s.perf.dlss = if val("VICTORY_DLSS") == "1" { val("VICTORY_DLSS_MODE") } else { "off".into() };
                     s.perf.console = val("VICTORY_MENU_CONSOLE");
                     if counters.is_none() {
@@ -1640,6 +1681,11 @@ struct GameSettings {
     display: usize,
     /// The launcher's overlay over the game: 0 off, 1 fps only, 2 detailed.
     overlay: usize,
+    /// The game's own ray tracing: 0 off, 1 on (VICTORY_BVH_BUILDER; Leonida builds: -RayTracing), 2 on the card's
+    /// RT cores (VICTORY_HW_RT, builds that have it; a trial).
+    rt: usize,
+    /// The game's own motion blur (Leonida builds: -MotionBlur; VIctory builds leave it out).
+    blur: usize,
 }
 /// The graphics card's name from the display adapters' registry keys, NVIDIA first
 /// (for example "NVIDIA GeForce RTX 4080").
@@ -1733,7 +1779,7 @@ fn best_settings(gpu: &str, vram: f32, screen: (i32, i32), ram: f32, cur: &GameS
     why.push(match fgm { 0 => "FRAME GENERATION OFF: needs an RTX 40 or newer".into(), 2 => "FRAME GENERATION 2X: RTX 40 card".into(), _ => "FRAME GENERATION 3X: RTX 50 card".into() });
     let workers = if ram >= 60.0 { 12 } else if ram >= 44.0 { 8 } else if ram >= 28.0 { 4 } else { 2 };
     why.push(format!("{workers} SHADER WORKERS: {ram:.0} GB of RAM (set when it starts)"));
-    (GameSettings { series_x, dlss, res, fps: cur.fps, fg, display: cur.display, overlay: cur.overlay }, why)
+    (GameSettings { series_x, dlss, res, fps: cur.fps, fg, display: cur.display, overlay: cur.overlay, rt: cur.rt, blur: cur.blur }, why)
 }
 /// %LOCALAPPDATA%\victory\victory-settings.txt, the file the in-game F1 menu writes.
 fn menu_file() -> PathBuf {
@@ -1754,7 +1800,9 @@ fn load_game_settings() -> GameSettings {
     // full screen: either build's switch counts (the F1 menu of some builds writes its own)
     let display = usize::from(get("VICTORY_DISPLAY") == "fullscreen" || get("VICTORY_FULLSCREEN") == "1");
     let overlay = get("VICTORY_MENU_OVERLAY").parse::<usize>().unwrap_or(0).min(2);
-    GameSettings { series_x, dlss, res, fps, fg, display, overlay }
+    let rt = if get("VICTORY_HW_RT") == "1" { 2 } else { usize::from(get("VICTORY_BVH_BUILDER") == "1") };
+    let blur = usize::from(get("VICTORY_MENU_MOTION_BLUR") == "1");
+    GameSettings { series_x, dlss, res, fps, fg, display, overlay, rt, blur }
 }
 /// Writes only the launcher's keys; every other line (controller choice, presets...) is kept.
 fn save_game_settings(g: &GameSettings) -> std::io::Result<()> {
@@ -1772,6 +1820,10 @@ fn save_game_settings(g: &GameSettings) -> std::io::Result<()> {
         ("VICTORY_DISPLAY", if g.display == 1 { "fullscreen".into() } else { String::new() }),
         ("VICTORY_FULLSCREEN", if g.display == 1 { "1".into() } else { String::new() }),
         ("VICTORY_MENU_OVERLAY", g.overlay.to_string()),
+        // ray tracing: the switches VIctory builds read themselves (empty: unset); launch-leonida.ps1 maps them too
+        ("VICTORY_BVH_BUILDER", if g.rt == 1 { "1".into() } else { String::new() }),
+        ("VICTORY_HW_RT", if g.rt == 2 { "1".into() } else { String::new() }),
+        ("VICTORY_MENU_MOTION_BLUR", g.blur.to_string()),
     ];
     let mut out: Vec<String> = Vec::new();
     let mut done = vec![false; mine.len()];
@@ -1855,6 +1907,27 @@ struct SettingsUi {
 mod tests {
     use super::*;
     #[test]
+    fn overlay_fsr_draws() {
+        let mut t = Text::load();
+        let mut st = Status::default();
+        (st.perf.fps, st.perf.fg_x, st.perf.fsr, st.perf.fsr_set, st.perf.ms) = (21.0, 2, true, true, 47.0);
+        let hist: std::collections::VecDeque<f32> = (0..60).map(|i| 38.0 + (i % 7) as f32).collect();
+        for (mode, name) in [(1, "mk-ov-fps.png"), (2, "mk-ov-detailed.png")] {
+            let pm = overlay_pixmap(&mut t, mode, "", &st, 8.0, &hist, 1.5).unwrap();
+            pm.save_png(std::env::temp_dir().join(name)).unwrap();
+        }
+        st.perf.fsr = false;
+        st.perf.fg_x = 0;
+        let pm = overlay_pixmap(&mut t, 1, "", &st, 8.0, &hist, 1.5).unwrap();
+        pm.save_png(std::env::temp_dir().join("mk-ov-menu.png")).unwrap();
+    }
+    #[test]
+    fn panel_draws() {
+        let mut t = Text::load();
+        let pm = panel_pixmap(&mut t, 0, MouseCtl { sens: 0.35, invert: false, on: true }, 1.5).unwrap();
+        pm.save_png(std::env::temp_dir().join("mk-panel.png")).unwrap();
+    }
+    #[test]
     fn unpack_writes_missing_updates_own_keeps_hand_edits() {
         let dir = std::env::temp_dir().join(format!("mk-unpack-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1899,7 +1972,7 @@ mod tests {
     }
     #[test]
     fn best_settings_follow_the_hardware() {
-        let cur = GameSettings { series_x: false, dlss: 2, res: 0, fps: 1, fg: 0, display: 0, overlay: 0 };
+        let cur = GameSettings { series_x: false, dlss: 2, res: 0, fps: 1, fg: 0, display: 0, overlay: 0, rt: 0, blur: 0 };
         // the 4080 SUPER PC: 16 GB card, 4K screen, 32 GB RAM
         let (g, why) = best_settings("NVIDIA GeForce RTX 4080 SUPER", 16.0, (3840, 2160), 31.8, &cur);
         assert!(g.series_x && g.res == 2 && GDLSS[g.dlss].0 == "performance" && g.fg == 2 && g.fps == 1);
@@ -2426,9 +2499,13 @@ impl Renderer {
         y += step;
         // Frame generation: only cards that can run it get the choice
         let fgm = set.fg_max;
-        let fg_ok = fgm > 0 && GDLSS[d.dlss].0 != "off" && GDLSS[d.dlss].0 != "dlaa" && set.build_dlss == 0;
-        let fg_note = if fgm == 0 {
-            "Needs an RTX 40 or newer".to_string()
+        // Cards without DLSS frame generation get AMD FSR 3 frame generation (any card; on Series X it
+        // needs DLSS upscaling, not DLAA), in builds that have it.
+        let fsr = fgm == 0;
+        let up = GDLSS[d.dlss].0 != "off" && GDLSS[d.dlss].0 != "dlaa";
+        let fg_ok = if fsr { !d.series_x || (up && set.build_dlss == 0) } else { up && set.build_dlss == 0 };
+        let fg_note = if fsr {
+            if fg_ok { "AMD FSR 3, any card (builds that have it)".to_string() } else { "FSR 3 on Series X needs DLSS on (not DLAA)".to_string() }
         } else if no_dlss {
             "This build has no DLSS".to_string()
         } else if set.build_dlss == 3 {
@@ -2443,7 +2520,8 @@ impl Renderer {
         if fgm >= 4 {
             self.seg(pm, ts, ix, y + 22.0, iw, &[("g_fg_0", "OFF"), ("g_fg_2", "2X"), ("g_fg_3", "3X"), ("g_fg_4", "4X")], fg_sel(d.fg), fg_ok, hover, a);
         } else {
-            self.seg(pm, ts, ix, y + 22.0, iw, &[("g_fg_0", "OFF"), ("g_fg_2", "ON")], if d.fg > 0 && fg_ok { 1 } else { 0 }, fg_ok, hover, a);
+            let on_label = if fsr { "FSR 3" } else { "ON" };
+            self.seg(pm, ts, ix, y + 22.0, iw, &[("g_fg_0", "OFF"), ("g_fg_2", on_label)], if d.fg > 0 && fg_ok { 1 } else { 0 }, fg_ok, hover, a);
         }
         y += step;
         label(self, pm, "OUTPUT SIZE", y, "");
@@ -2505,24 +2583,34 @@ impl Renderer {
             let l = s.text.shape(F::Ui, txt, 12.0, 0.1);
             draw_shape(pm, &l, ix, y, &solid(c(180.0 * a, 196, 192, 214)), ts);
         };
+        // four rows, each a label, its choices and one line under them (they all fit above SAVE)
         label(self, pm, "SHOW THE GAME IN", y);
         self.seg(pm, ts, ix, y + 22.0, iw, &[("g_disp_0", "A WINDOW"), ("g_disp_1", "FULL SCREEN")], d.display, true, hover, a);
-        say(self, pm, "Full screen fills the screen without a border, on any build.", y + 82.0);
-        say(self, pm, "Some builds also switch with Alt+Enter while playing.", y + 100.0);
-        y += 130.0;
+        say(self, pm, "Full screen: no border, on any build (some also switch with Alt+Enter).", y + 80.0);
+        y += 100.0;
         label(self, pm, "PERFORMANCE OVERLAY", y);
         self.seg(pm, ts, ix, y + 22.0, iw, &[("g_ov_0", "OFF"), ("g_ov_1", "FPS"), ("g_ov_2", "DETAILED")], d.overlay, true, hover, a);
-        let lines: &[&str] = match d.overlay {
-            0 => &["No overlay over the game."],
-            1 => &["Frames per second (with frame generation) and frame time,", "in the game's top-left corner."],
-            _ => &["Also: CPU vs GPU time, game RAM, paging to disk, video", "memory, pipelines being made, and warnings."],
+        let ov_note = match d.overlay {
+            0 => "No overlay over the game.",
+            1 => "FPS (with frame generation) in the corner. Ctrl+Shift+F10 hides it.",
+            _ => "Adds CPU, GPU, RAM, VRAM and warnings. Ctrl+Shift+F10 hides it.",
         };
-        for (k, l) in lines.iter().enumerate() {
-            say(self, pm, l, y + 82.0 + k as f32 * 18.0);
-        }
-        y += 130.0;
-        say(self, pm, "Ctrl+Shift+F10 hides or shows it while playing. It is the same on", y);
-        say(self, pm, "every build. Each run also saves its numbers in perf.csv.", y + 18.0);
+        say(self, pm, ov_note, y + 80.0);
+        y += 100.0;
+        // The game's own ray tracing: every build has a switch for it (VIctory builds VICTORY_BVH_BUILDER, Leonida
+        // builds -RayTracing); hardware RT cores only where the build has VICTORY_HW_RT (others run it in shaders).
+        label(self, pm, "RAY TRACING", y);
+        self.seg(pm, ts, ix, y + 22.0, iw, &[("g_rt_0", "OFF"), ("g_rt_1", "ON"), ("g_rt_2", "ON RT CORES")], d.rt, true, hover, a);
+        let rt_note = match d.rt {
+            0 => "Off: builds light those places with their own estimate (fast).",
+            1 => "The game's light, shadows and reflections. Much slower.",
+            _ => "A trial on the card's RT cores, in builds that have it.",
+        };
+        say(self, pm, rt_note, y + 80.0);
+        y += 100.0;
+        label(self, pm, "MOTION BLUR (LEONIDA BUILDS, LIKE MANDY)", y);
+        self.seg(pm, ts, ix, y + 22.0, iw, &[("g_blur_0", "OFF"), ("g_blur_1", "ON")], d.blur, true, hover, a);
+
     }
 
     fn launcher_tab(&mut self,pm: &mut Pixmap, hover: Option<&'static str>, set: &mut SettingsUi, ts: Transform, ix: f32, iw: f32, y0: f32, a: f32) {
@@ -3237,6 +3325,7 @@ impl Renderer {
                         "stale" => (cg(255.0, GOLD), "CHANGED SINCE ITS PRELOAD: PRELOAD AGAIN".to_string(), true),
                         "failed" => (c(255.0, 255, 86, 96), "PRELOAD FAILED: CLICK TO TRY AGAIN".to_string(), true),
                         "none" => (c(255.0, 120, 116, 140), "CAN'T PRELOAD: THE FIRST MINUTES STUTTER".to_string(), false),
+                        "auto" => (c(255.0, 70, 235, 140), "PRELOADS BY ITSELF AT EVERY PLAY (1 TO 4 MIN THE FIRST TIME)".to_string(), false),
                         _ if cp.preload == "unknown" => (c(255.0, 120, 116, 140), String::new(), false),
                         _ => (cg(255.0, GOLD), "NOT PRELOADED: CLICK TO PRELOAD (5 TO 10 MIN)".to_string(), true),
                     }
@@ -3549,7 +3638,7 @@ impl Renderer {
         }
         // a quiet tip next to PLAY: this build can preload and has not (click: preload; x: not now)
         let cp = st.caps.iter().find(|c| c.0 == ename).map(|c| c.1.clone());
-        if let Some(cp) = cp.filter(|c| matches!(c.pre, "no" | "stale" | "failed") && !matches!(c.preload.as_str(), "none" | "unknown") && !c.later && !busy) {
+        if let Some(cp) = cp.filter(|c| matches!(c.pre, "no" | "stale" | "failed") && !matches!(c.preload.as_str(), "none" | "auto" | "unknown") && !c.later && !busy) {
             let tw = 250.0;
             let hp = self.hover_amount("pre_tip", hover == Some("pre_tip"));
             fill(pm, rrect(ux, y + 8.0, tw, 46.0, 6.0), &solid(c((18.0 + 22.0 * hp) * pa, 255, 255, 255)), ts);
@@ -3587,7 +3676,9 @@ impl Renderer {
         }
 
         let ba = a * ease((t - 2.0) / 0.6);
-        self.button_ghost(pm, ts, "preload", x0, 476.0, 120.0, 34.0, "PRELOAD", !busy, hover, ba);
+        // a build that preloads by itself at every PLAY (Leonida builds) or cannot preload: the button is off
+        let can_pre = st.caps.iter().find(|c| c.0 == ename).is_none_or(|c| !matches!(c.1.pre, "auto" | "none"));
+        self.button_ghost(pm, ts, "preload", x0, 476.0, 120.0, 34.0, "PRELOAD", !busy && can_pre, hover, ba);
         self.button_ghost(pm, ts, "runs", x0 + 130.0, 476.0, 120.0, 34.0, "OPEN LOG", true, hover, ba);
         self.button_ghost(pm, ts, "build", x0 + 260.0, 476.0, 120.0, 34.0, "REBUILD", !busy, hover, ba);
         self.button_ghost(pm, ts, "change_build", x0 + 390.0, 476.0, 170.0, 34.0, "CHANGE BUILD", true, hover, ba);
@@ -4051,10 +4142,11 @@ fn build_tag(work: &FsPath, e: &Engine) -> String {
 
 // ---------------------------------------------------------------- scripts carried in the exe
 /// The scripts the launcher runs, built into the exe so the exe alone is a full install.
-const EMBEDDED: [(&str, &[u8]); 3] = [
+const EMBEDDED: [(&str, &[u8]); 4] = [
     ("mk-repos.ps1", include_bytes!("../embed/mk-repos.ps1")),
     ("launch-vibr.ps1", include_bytes!("../embed/launch-vibr.ps1")),
     ("launch-victorynvidia.ps1", include_bytes!("../embed/launch-victorynvidia.ps1")),
+    ("launch-leonida.ps1", include_bytes!("../embed/launch-leonida.ps1")),
 ];
 fn fnv(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ *x as u64).wrapping_mul(0x0100_0000_01b3))
@@ -4235,7 +4327,10 @@ unsafe extern "system" fn tray_proc(h: *mut c_void, m: u32, w: usize, l: isize) 
     // Ctrl+Shift+F12: close the game even when its window is frozen over everything (no question:
     // a frozen game cannot show one, and the keys are hard to press by accident)
     if m == WM_HOTKEY {
-        if w == 2 {
+        if w == 3 {
+            // F8 (registered only while a game runs): the mouse panel
+            tray_ask(16);
+        } else if w == 2 {
             // Ctrl+Shift+F10: overlay on / off
             OVERLAY_HIDDEN.fetch_xor(true, Ordering::Relaxed);
             tray_ask(8);
@@ -4262,17 +4357,22 @@ struct Overlay {
 }
 impl Overlay {
     fn new() -> Option<Overlay> {
+        Overlay::make(false)
+    }
+    /// `panel`: the F8 menu's window instead, which takes clicks and keys (panel_proc).
+    fn make(panel: bool) -> Option<Overlay> {
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
         unsafe {
             let inst = GetModuleHandleW(std::ptr::null());
-            let class = wide("ProjectMKOverlay");
+            let class = wide(if panel { "ProjectMKPanel" } else { "ProjectMKOverlay" });
             let mut wc: WNDCLASSW = std::mem::zeroed();
-            wc.lpfnWndProc = Some(DefWindowProcW);
+            wc.lpfnWndProc = Some(if panel { panel_proc } else { DefWindowProcW });
             wc.hInstance = inst;
             wc.lpszClassName = class.as_ptr();
+            wc.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
             RegisterClassW(&wc);
-            let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let ex = if panel { WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW } else { WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE };
             let hwnd = CreateWindowExW(ex, class.as_ptr(), wide("Project MK overlay").as_ptr(), WS_POPUP, 0, 0, 1, 1, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null());
             (!hwnd.is_null()).then_some(Overlay { hwnd, shown: false })
         }
@@ -4330,6 +4430,166 @@ impl Drop for Overlay {
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.hwnd) };
     }
 }
+// ---------------------------------------------------------------- F8: mouse settings over the game
+/// Builds that turn keyboard and mouse into a stand-in pad read %LOCALAPPDATA%\ProjectMK\controls.txt
+/// (VICTORY_CONTROLS_FILE, set by launch-victorynvidia.ps1) again within half a second of a change, so
+/// the F8 panel only edits that file. The same defaults as the launch script writes.
+const CONTROLS_DEFAULT: &str = "# Project MK keyboard and mouse controls. Each line: <pad button> <key> [<key>] (Windows key codes in hex).\r\n\
+# 01 left mouse, 02 right mouse, 04 middle mouse, 10 Shift, 11 Ctrl. The game re-reads this file while it runs.\r\n\
+mouse 1\r\nsensitivity 0.35\r\ninvert_y 0\r\ndeadzone 0.15\r\n\
+menu 1B\r\nview 09 4D\r\na 0D 20\r\nb 08 52\r\nx 10 58\r\ny 46 59\r\n\
+up 26\r\ndown 28\r\nleft 25\r\nright 27\r\nlb 51\r\nrb 45\r\nls 11\r\nrs 56 04\r\n\
+lt 02 5A\r\nrt 01 43\r\nmove_up 57\r\nmove_down 53\r\nmove_left 41\r\nmove_right 44\r\n\
+look_up 49\r\nlook_down 4B\r\nlook_left 4A\r\nlook_right 4C\r\n";
+const SENS_DEFAULT: f32 = 0.35;
+
+fn controls_path() -> PathBuf {
+    mk_dir().join("controls.txt")
+}
+/// The mouse lines of controls.txt: speed, invert up/down, mouse look on.
+#[derive(Clone, Copy, PartialEq)]
+struct MouseCtl {
+    sens: f32,
+    invert: bool,
+    on: bool,
+}
+fn load_mouse_ctl() -> MouseCtl {
+    let text = std::fs::read_to_string(controls_path()).unwrap_or_else(|_| CONTROLS_DEFAULT.into());
+    let mut m = MouseCtl { sens: SENS_DEFAULT, invert: false, on: true };
+    for l in text.lines() {
+        let mut w = l.split_whitespace();
+        match (w.next(), w.next()) {
+            (Some("sensitivity"), Some(v)) => m.sens = v.parse::<f32>().ok().filter(|v| v.is_finite()).unwrap_or(m.sens).clamp(0.05, 5.0),
+            (Some("invert_y"), Some(v)) => m.invert = v == "1",
+            (Some("mouse"), Some(v)) => m.on = v != "0",
+            _ => {}
+        }
+    }
+    m
+}
+/// Writes the mouse lines into controls.txt, keeping every other line (the keys someone changed).
+fn save_mouse_ctl(m: MouseCtl) {
+    let p = controls_path();
+    let text = std::fs::read_to_string(&p).unwrap_or_else(|_| CONTROLS_DEFAULT.into());
+    let want = [("sensitivity", format!("sensitivity {:.2}", m.sens)), ("invert_y", format!("invert_y {}", m.invert as u8)), ("mouse", format!("mouse {}", m.on as u8))];
+    let mut done = [false; 3];
+    let mut out: Vec<String> = text
+        .lines()
+        .map(|l| {
+            let first = l.split_whitespace().next().unwrap_or("");
+            match want.iter().position(|(k, _)| *k == first) {
+                Some(i) => {
+                    done[i] = true;
+                    want[i].1.clone()
+                }
+                None => l.to_string(),
+            }
+        })
+        .collect();
+    for (i, (_, line)) in want.iter().enumerate() {
+        if !done[i] {
+            out.push(line.clone());
+        }
+    }
+    let _ = std::fs::create_dir_all(mk_dir());
+    let _ = std::fs::write(&p, out.join("\r\n") + "\r\n");
+}
+
+/// What the F8 panel's window got: a key, a click (window pixels), or it lost the focus.
+enum PanelEv {
+    Key(u32),
+    Click(i32, i32),
+    Lost,
+}
+static PANEL_EVENTS: Mutex<Vec<PanelEv>> = Mutex::new(Vec::new());
+fn panel_push(e: PanelEv) {
+    if let Ok(mut v) = PANEL_EVENTS.lock() {
+        v.push(e);
+    }
+    tray_ask(32);
+}
+unsafe extern "system" fn panel_proc(h: *mut c_void, m: u32, w: usize, l: isize) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    match m {
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            panel_push(PanelEv::Key(w as u32));
+            0
+        }
+        WM_LBUTTONDOWN => {
+            panel_push(PanelEv::Click((l & 0xFFFF) as i16 as i32, ((l >> 16) & 0xFFFF) as i16 as i32));
+            0
+        }
+        WM_ACTIVATE => {
+            if w & 0xFFFF == 0 {
+                panel_push(PanelEv::Lost);
+            }
+            DefWindowProcW(h, m, w, l)
+        }
+        _ => DefWindowProcW(h, m, w, l),
+    }
+}
+
+/// The F8 panel: its window, the row picked, the values, and its scale.
+struct Panel {
+    win: Overlay,
+    sel: usize,
+    m: MouseCtl,
+    k: f32,
+}
+const PANEL_W: f32 = 460.0;
+const PANEL_ROWS: [&str; 5] = ["MOUSE SPEED", "INVERT UP / DOWN", "MOUSE LOOK", "RESET MOUSE", "BACK TO GAME"];
+fn panel_row_y(i: usize) -> f32 {
+    84.0 + i as f32 * 44.0
+}
+fn panel_h() -> f32 {
+    panel_row_y(PANEL_ROWS.len()) + 36.0
+}
+fn panel_pixmap(text: &mut Text, sel: usize, m: MouseCtl, k: f32) -> Option<Pixmap> {
+    let (w, h) = (PANEL_W, panel_h());
+    let mut pm = Pixmap::new((w * k).ceil() as u32, (h * k).ceil() as u32)?;
+    let ts = Transform::from_scale(k, k);
+    let gold = (242u8, 200u8, 120u8);
+    fill(&mut pm, rrect(0.0, 0.0, w, h, 12.0), &solid(c(238.0, 14, 11, 28)), ts);
+    stroke(&mut pm, rrect(0.5, 0.5, w - 1.0, h - 1.0, 12.0), 1.0, c(90.0, gold.0, gold.1, gold.2), ts);
+    let t = text.shape(F::Heavy, "MOUSE", 22.0, 1.4);
+    draw_shape(&mut pm, &t, 24.0, 42.0, &solid(c(255.0, gold.0, gold.1, gold.2)), ts);
+    let s = text.shape(F::Bold, "CHANGES WORK AS SOON AS YOU ARE BACK IN THE GAME", 10.0, 1.0);
+    draw_shape(&mut pm, &s, 24.0, 62.0, &solid(c(170.0, 205, 200, 225)), ts);
+    for (i, label) in PANEL_ROWS.iter().enumerate() {
+        let y = panel_row_y(i);
+        let on = i == sel;
+        if on {
+            fill(&mut pm, rrect(14.0, y, w - 28.0, 38.0, 8.0), &solid(c(40.0, gold.0, gold.1, gold.2)), ts);
+            stroke(&mut pm, rrect(14.5, y + 0.5, w - 29.0, 37.0, 8.0), 1.0, c(200.0, gold.0, gold.1, gold.2), ts);
+        }
+        let col = if on { c(255.0, 255, 255, 255) } else { c(215.0, 225, 222, 236) };
+        let ls = text.shape(F::Bold, label, 13.0, 1.2);
+        draw_shape(&mut pm, &ls, 30.0, y + 24.0, &solid(col), ts);
+        let val = match i {
+            0 => Some(format!("{:.2}", m.sens)),
+            1 => Some(if m.invert { "ON".into() } else { "OFF".into() }),
+            2 => Some(if m.on { "ON".into() } else { "OFF".into() }),
+            _ => None,
+        };
+        if i == 0 {
+            // [-] 0.35 [+]
+            for (bx, sign) in [(w - 168.0, "-"), (w - 62.0, "+")] {
+                fill(&mut pm, rrect(bx, y + 5.0, 32.0, 28.0, 6.0), &solid(c(60.0, 255, 255, 255)), ts);
+                let ss = text.shape(F::Heavy, sign, 16.0, 0.0);
+                draw_shape(&mut pm, &ss, bx + 16.0 - ss.width / 2.0, y + 25.0, &solid(c(255.0, 255, 255, 255)), ts);
+            }
+        }
+        if let Some(v) = val {
+            let vs = text.shape(F::Heavy, &v, 14.0, 0.6);
+            let x = if i == 0 { w - 99.0 - vs.width / 2.0 } else { w - 30.0 - vs.width };
+            draw_shape(&mut pm, &vs, x, y + 24.0, &solid(c(255.0, gold.0, gold.1, gold.2)), ts);
+        }
+    }
+    let f = text.shape(F::Bold, "UP / DOWN PICK    LEFT / RIGHT CHANGE    F8 OR ESC: BACK TO GAME", 9.5, 1.0);
+    draw_shape(&mut pm, &f, w / 2.0 - f.width / 2.0, h - 14.0, &solid(c(150.0, 205, 200, 225)), ts);
+    Some(pm)
+}
+
 /// The overlay's lines under the gauges: what is worth knowing right now (kind 1 plain, 2 dim, 3 red).
 fn overlay_extra(mode: usize, ms: f32, st: &Status) -> Vec<(String, u8)> {
     let p = &st.perf;
@@ -4340,7 +4600,7 @@ fn overlay_extra(mode: usize, ms: f32, st: &Status) -> Vec<(String, u8)> {
         if p.being_made > 0 {
             out.push((format!("{} PIPELINES BEING MADE: EXPECT STUTTER", p.being_made), 3));
         }
-        let fg = if p.fg_x >= 2 { format!("FRAME GEN {}X", p.fg_x) } else { "FRAME GEN OFF".into() };
+        let fg = if p.fsr { "FSR 3 FRAME GEN 2X".into() } else if p.fg_x >= 2 { format!("FRAME GEN {}X", p.fg_x) } else { "FRAME GEN OFF".into() };
         let console = if p.console.is_empty() { String::new() } else { format!("   {}", p.console.to_uppercase().replace('-', " ")) };
         out.push((format!("DLSS {}   {fg}{console}", p.dlss.to_uppercase()), 2));
     }
@@ -4360,7 +4620,10 @@ fn overlay_pixmap(text: &mut Text, mode: usize, title: &str, st: &Status, vram_t
     let drawn = tf.unwrap_or(p.fps);
     let shown = tfg.or((p.fg_x >= 2 && drawn > 0.0).then(|| drawn * p.fg_x as f32));
     let big = shown.unwrap_or(drawn);
-    let vals: Vec<f32> = hist.iter().copied().filter(|v| *v > 0.0).collect();
+    // Menus and loading screens run uncapped at hundreds of fps: once the game is in the world (under
+    // 200), those are left out of the average and the graph's scale (an AVG of 367 at 37 fps was wrong).
+    let menu_cut = if big < 200.0 { 240.0 } else { f32::MAX };
+    let vals: Vec<f32> = hist.iter().copied().filter(|v| *v > 0.0 && *v <= menu_cut).collect();
     let avg = if vals.is_empty() { big } else { vals.iter().sum::<f32>() / vals.len() as f32 };
     let extra = overlay_extra(mode, tms.unwrap_or(p.ms), st);
     let green = (96u8, 236u8, 124u8);
@@ -4395,17 +4658,28 @@ fn overlay_pixmap(text: &mut Text, mode: usize, title: &str, st: &Status, vram_t
     let x0 = left_w + 16.0;
     let bs = text.shape(F::Heavy, &format!("{big:.0}"), 38.0, 0.6);
     draw_shape(&mut pm, &bs, x0, 50.0, &solid(c(255.0, green.0, green.1, green.2)), ts);
-    let fl = text.shape(F::Bold, "FPS", 11.0, 1.6);
+    // With frame generation: the big number is the TOTAL shown, and beside it the REAL frames the game
+    // draws; the line under them says how many frame generation adds.
+    let fg_on = shown.is_some();
+    let fl = text.shape(F::Bold, if fg_on { "FPS TOTAL" } else { "FPS" }, 11.0, 1.6);
     draw_shape(&mut pm, &fl, x0 + bs.width + 6.0, 50.0, &solid(c(220.0, green.0, green.1, green.2)), ts);
+    if fg_on || p.fsr_set {
+        let rn = text.shape(F::Heavy, &format!("{drawn:.0}"), 22.0, 0.6);
+        let rl = text.shape(F::Bold, "REAL", 9.0, 1.6);
+        let right = x0 + gw - 16.0;
+        draw_shape(&mut pm, &rl, right - rl.width, 26.0, &solid(c(200.0, 225, 222, 236)), ts);
+        draw_shape(&mut pm, &rn, right - rn.width, 50.0, &solid(c(255.0, 245, 245, 250)), ts);
+    }
+    let kind = if p.fsr || (p.fsr_set && !fg_on) { "FSR 3" } else { "FRAME GEN" };
     let sub = match shown {
-        Some(_) if p.fg_x >= 2 => format!("AVG {avg:.0}   FRAME GEN {}X: {drawn:.0} DRAWN", p.fg_x),
-        Some(_) => format!("AVG {avg:.0}   WITH FRAME GEN: {drawn:.0} DRAWN"),
+        Some(total) => format!("+{:.0} {kind} FRAMES   AVG {avg:.0} TOTAL", (total - drawn).max(0.0)),
+        None if p.fsr_set => "FSR 3 ON: STARTS IN THE WORLD".to_string(),
         None => format!("AVG FPS {avg:.0}"),
     };
     let ss = text.shape(F::Bold, &sub, 10.5, 1.0);
     draw_shape(&mut pm, &ss, x0, 68.0, &solid(c(210.0, 205, 228, 210)), ts);
     let (gx, gy, gwi, gh) = (x0, 78.0, gw - 16.0, 34.0);
-    let top = hist.iter().copied().fold(1.0f32, f32::max) * 1.1;
+    let top = hist.iter().copied().filter(|v| *v <= menu_cut).fold(1.0f32, f32::max) * 1.1;
     if hist.len() >= 2 {
         let n = 120.0;
         let step = gwi / (n - 1.0);
@@ -4586,6 +4860,13 @@ struct App {
     /// The overlay over the game, when it was last drawn, and the card's video memory (GB).
     overlay: Option<Overlay>,
     overlay_t: Instant,
+    /// The F8 mouse panel while it is open, and whether F8 is taken (only while a game runs).
+    panel: Option<Panel>,
+    f8_on: bool,
+    /// The game window whose cursor was seen hidden (mouse look): its mouse lock is kept (cursor_guard).
+    mouse_look: usize,
+    /// The box the launcher holds the hidden cursor in (screen pixels), while it does.
+    guard_box: Option<(i32, i32, i32, i32)>,
     vram_total: f32,
     /// When the launcher last looked for a newer launcher release.
     launcher_check: Instant,
@@ -4687,15 +4968,248 @@ impl App {
                 let _ = f.write_all(line.as_bytes());
             }
         }
+        // Leonida builds draw their own "FPS: 31.8" in the top-left corner: the overlay goes under it
+        let below = if title.contains("| Leonida") { (30.0 * k) as i32 } else { 0 };
         if let Some(o) = self.overlay.as_mut() {
-            o.present(&pm, pt.x + pad, pt.y + pad);
+            o.present(&pm, pt.x + pad, pt.y + pad + below);
         }
         true
     }
 
     /// What the tray icon asked for (open, quit, put the icon back after Explorer restarted).
+    /// Builds that turn the mouse into the camera hide the cursor over the game and keep it inside the
+    /// game's picture, but that lock is lost again and again (other programs may let it go), and the
+    /// mouse then wanders onto a second screen and clicks there. Once the cursor has been seen hidden
+    /// over the game, the launcher puts the lock back while the game is in front.
+    fn cursor_guard(&mut self) {
+        use windows_sys::Win32::Foundation::{POINT, RECT};
+        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let hwnd = GAME_HWND.load(Ordering::Relaxed);
+        if hwnd == 0 || !GAME_ON.load(Ordering::Relaxed) || self.snapshot.is_some() {
+            self.mouse_look = 0;
+            self.release_box();
+            return;
+        }
+        unsafe {
+            // (Keeping the game always on top instead made the overlay flicker over it: no.)
+            let front = GetForegroundWindow() as usize == hwnd && IsIconic(hwnd as _) == 0;
+            if !front {
+                self.release_box();
+                return;
+            }
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd as _, &mut rc);
+            let (mut a, mut b) = (POINT { x: rc.left, y: rc.top }, POINT { x: rc.right, y: rc.bottom });
+            ClientToScreen(hwnd as _, &mut a);
+            ClientToScreen(hwnd as _, &mut b);
+            let r = RECT { left: a.x, top: a.y, right: b.x, bottom: b.y };
+            if r.right <= r.left || r.bottom <= r.top {
+                return;
+            }
+            // The hidden cursor is held in a small box in the middle of the picture: the camera reads the
+            // mouse's raw movement, not the cursor, and away from the edges no menu bar, dock, hot corner
+            // or taskbar that a desktop add-on puts on top (WacOS's menu bar did) can take the mouse.
+            let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            let half = ((r.right - r.left).min(r.bottom - r.top) / 8).max(32);
+            let boxr = RECT { left: cx - half, top: cy - half, right: cx + half, bottom: cy + half };
+            let mut now: RECT = std::mem::zeroed();
+            let ours = GetClipCursor(&mut now) != 0 && (now.left, now.top, now.right, now.bottom) == (boxr.left, boxr.top, boxr.right, boxr.bottom);
+            let mut ci: CURSORINFO = std::mem::zeroed();
+            ci.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+            if GetCursorInfo(&mut ci) == 0 {
+                return;
+            }
+            let p = ci.ptScreenPos;
+            let over = p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom;
+            let hidden = ci.flags & CURSOR_SHOWING == 0;
+            // Only while the game hides its cursor right now: a game that shows it again (a pause menu: Leonida
+            // builds free the mouse with Esc) gets it back at once, never held in the box.
+            if !hidden || !load_mouse_ctl().on {
+                if ours {
+                    ClipCursor(std::ptr::null());
+                    self.guard_box = None;
+                }
+                return;
+            }
+            if over {
+                self.mouse_look = hwnd;
+            }
+            if self.mouse_look == hwnd && !ours {
+                ClipCursor(&boxr);
+                self.guard_box = Some((boxr.left, boxr.top, boxr.right, boxr.bottom));
+            }
+        }
+    }
+    /// The mouse goes free again when the box is still the launcher's (a game that ended or crashed while it held
+    /// the mouse, or another window in front): a lock left behind would keep the mouse in the middle of the screen.
+    fn release_box(&mut self) {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClipCursor};
+        let Some(b) = self.guard_box.take() else { return };
+        unsafe {
+            let mut now: RECT = std::mem::zeroed();
+            if GetClipCursor(&mut now) != 0 && (now.left, now.top, now.right, now.bottom) == b {
+                ClipCursor(std::ptr::null());
+            }
+        }
+    }
+    /// F8 belongs to the launcher only while a game runs (other programs keep it otherwise).
+    fn f8_sync(&mut self) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_F8};
+        // Not over Leonida builds: their keyboard and mouse are their own (the panel's file is not read) and
+        // their own keys stay theirs.
+        let leonida = {
+            let h = GAME_HWND.load(Ordering::Relaxed);
+            h != 0 && window_title(h).contains("| Leonida")
+        };
+        let want = GAME_ON.load(Ordering::Relaxed) && self.snapshot.is_none() && !leonida;
+        if want == self.f8_on {
+            return;
+        }
+        let Some(t) = &self.tray else { return };
+        unsafe {
+            if want {
+                RegisterHotKey(t.hwnd, 3, MOD_NOREPEAT, VK_F8 as u32);
+            } else {
+                UnregisterHotKey(t.hwnd, 3);
+            }
+        }
+        self.f8_on = want;
+        if !want {
+            self.panel_close(false);
+        }
+    }
+    /// Opens the F8 panel over the middle of the game and gives it the keys and the mouse (the game
+    /// ignores both while it is not in front), or closes it.
+    fn panel_toggle(&mut self) {
+        if self.panel.is_some() {
+            self.panel_close(true);
+            return;
+        }
+        let hwnd = GAME_HWND.load(Ordering::Relaxed);
+        if hwnd == 0 || !GAME_ON.load(Ordering::Relaxed) {
+            return;
+        }
+        let k = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd as _) } as f32 / 96.0;
+        let k = if k > 0.5 { k } else { 1.0 };
+        let Some(win) = Overlay::make(true) else { return };
+        if let Ok(mut v) = PANEL_EVENTS.lock() {
+            v.clear();
+        }
+        self.panel = Some(Panel { win, sel: 0, m: load_mouse_ctl(), k });
+        self.panel_draw();
+        if let Some(p) = &self.panel {
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(p.win.hwnd) };
+        }
+    }
+    fn panel_close(&mut self, back_to_game: bool) {
+        if self.panel.take().is_none() {
+            return;
+        }
+        let hwnd = GAME_HWND.load(Ordering::Relaxed);
+        if back_to_game && hwnd != 0 {
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd as _) };
+        }
+    }
+    fn panel_draw(&mut self) {
+        use windows_sys::Win32::Foundation::{POINT, RECT};
+        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+        let hwnd = GAME_HWND.load(Ordering::Relaxed);
+        let (Some(p), Some(r)) = (self.panel.as_mut(), self.r.as_mut()) else { return };
+        let Some(pm) = panel_pixmap(&mut r.text, p.sel, p.m, p.k) else { return };
+        let mut pt = POINT { x: 0, y: 0 };
+        let mut rc: RECT = unsafe { std::mem::zeroed() };
+        unsafe {
+            ClientToScreen(hwnd as _, &mut pt);
+            GetClientRect(hwnd as _, &mut rc);
+        }
+        let x = pt.x + (rc.right - pm.width() as i32) / 2;
+        let y = pt.y + (rc.bottom - pm.height() as i32) / 2;
+        p.win.present(&pm, x, y);
+    }
+    /// Keys and clicks the panel got: pick a row, change it (saved at once), or go back to the game.
+    fn panel_events(&mut self) {
+        let evs: Vec<PanelEv> = PANEL_EVENTS.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default();
+        if self.panel.is_none() {
+            return;
+        }
+        let n = PANEL_ROWS.len();
+        let mut close = false;
+        for e in evs {
+            let Some(p) = self.panel.as_mut() else { return };
+            // what to do: (row, -1 less / +1 more / 0 press)
+            let act: Option<(usize, i32)> = match e {
+                PanelEv::Lost => {
+                    // clicked elsewhere or Alt+Tab: just go away
+                    self.panel_close(false);
+                    return;
+                }
+                PanelEv::Key(0x1B) => {
+                    close = true;
+                    None
+                }
+                PanelEv::Key(0x26) => {
+                    p.sel = (p.sel + n - 1) % n;
+                    None
+                }
+                PanelEv::Key(0x28) => {
+                    p.sel = (p.sel + 1) % n;
+                    None
+                }
+                PanelEv::Key(0x25) | PanelEv::Key(0xBD) | PanelEv::Key(0x6D) => Some((p.sel, -1)),
+                PanelEv::Key(0x27) | PanelEv::Key(0xBB) | PanelEv::Key(0x6B) => Some((p.sel, 1)),
+                PanelEv::Key(0x0D) | PanelEv::Key(0x20) => Some((p.sel, 0)),
+                PanelEv::Key(_) => None,
+                PanelEv::Click(x, y) => {
+                    let (x, y) = (x as f32 / p.k, y as f32 / p.k);
+                    (0..n).find(|&i| y >= panel_row_y(i) && y < panel_row_y(i) + 38.0).map(|i| {
+                        p.sel = i;
+                        let d = if i == 0 && x >= PANEL_W - 168.0 && x < PANEL_W - 136.0 {
+                            -1
+                        } else if i == 0 && x >= PANEL_W - 62.0 && x < PANEL_W - 30.0 {
+                            1
+                        } else {
+                            0
+                        };
+                        (i, d)
+                    })
+                }
+            };
+            let Some((row, d)) = act else { continue };
+            let before = p.m;
+            match row {
+                0 => {
+                    // 0.05 steps up to 1, 0.1 above
+                    let step = if (d > 0 && p.m.sens < 0.999) || (d < 0 && p.m.sens <= 1.001) { 0.05 } else { 0.1 };
+                    p.m.sens = (((p.m.sens + d as f32 * step) * 100.0).round() / 100.0).clamp(0.05, 5.0);
+                }
+                1 => p.m.invert = !p.m.invert,
+                2 => p.m.on = !p.m.on,
+                3 if d == 0 => p.m = MouseCtl { sens: SENS_DEFAULT, invert: false, on: true },
+                4 if d == 0 => close = true,
+                _ => {}
+            }
+            if p.m != before {
+                save_mouse_ctl(p.m);
+            }
+        }
+        if close {
+            self.panel_close(true);
+        } else {
+            self.panel_draw();
+        }
+    }
+
     fn tray_events(&mut self, el: &ActiveEventLoop) {
         let ask = TRAY_ASK.swap(0, Ordering::Relaxed);
+        if ask & 16 != 0 {
+            self.panel_toggle();
+        }
+        if ask & 32 != 0 {
+            self.panel_events();
+        }
         if ask & 4 != 0 {
             if let Some(t) = &self.tray {
                 t.add();
@@ -5125,11 +5639,13 @@ impl App {
                 self.settings.news_open = false;
                 follow = REPO_UP.get(self.settings.news_idx).copied();
             }
-            _ if id.starts_with("g_fg_") => self.settings.g_draft.fg = id[5..].parse::<u32>().unwrap_or(0).min(self.settings.fg_max),
+            _ if id.starts_with("g_fg_") => self.settings.g_draft.fg = id[5..].parse::<u32>().unwrap_or(0).min(self.settings.fg_max.max(2)),
             _ if id.starts_with("g_res_") => self.settings.g_draft.res = id[6..].parse().unwrap_or(0),
             _ if id.starts_with("g_fps_") => self.settings.g_draft.fps = id[6..].parse().unwrap_or(3),
             _ if id.starts_with("g_disp_") => self.settings.g_draft.display = id[7..].parse::<usize>().unwrap_or(0).min(1),
             _ if id.starts_with("g_ov_") => self.settings.g_draft.overlay = id[5..].parse::<usize>().unwrap_or(0).min(2),
+            _ if id.starts_with("g_rt_") => self.settings.g_draft.rt = id[5..].parse::<usize>().unwrap_or(0).min(2),
+            _ if id.starts_with("g_blur_") => self.settings.g_draft.blur = id[7..].parse::<usize>().unwrap_or(0).min(1),
             _ => {}
         }
         if let Some(next) = follow {
@@ -5616,6 +6132,8 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         self.tray_events(el);
+        self.f8_sync();
+        self.cursor_guard();
         let overlay = self.overlay_tick();
         // a newer launcher: looked for every 15 minutes while it runs (and at every start)
         if self.snapshot.is_none() && self.launcher_check.elapsed() > Duration::from_secs(900) {
@@ -5649,7 +6167,8 @@ impl ApplicationHandler for App {
                 }
             }
             if self.hidden {
-                el.set_control_flow(if overlay {
+                // (a game in front with mouse look: its mouse lock is looked at twice a second too)
+                el.set_control_flow(if overlay || self.mouse_look != 0 {
                     ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(500))
                 } else if self.game_wait.is_some() || GAME_ON.load(Ordering::Relaxed) {
                     ControlFlow::WaitUntil(Instant::now() + Duration::from_secs(2))
@@ -5871,6 +6390,10 @@ fn main() {
         last_dlss: String::new(),
         overlay: None,
         overlay_t: Instant::now(),
+        panel: None,
+        f8_on: false,
+        mouse_look: 0,
+        guard_box: None,
         vram_total: vram_gb(),
         launcher_check: Instant::now(),
         fps_hist: std::collections::VecDeque::new(),

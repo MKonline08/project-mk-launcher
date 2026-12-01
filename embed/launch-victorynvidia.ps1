@@ -1,4 +1,4 @@
-﻿# Runs the from-source trustno1-coder VIctory-NVIDIA build with the game files read-locked and checked afterwards.
+# Runs the from-source trustno1-coder VIctory-NVIDIA build with the game files read-locked and checked afterwards.
 # Own cache/data folders (pipeline library is keyed by shader hash only, never share with other builds).
 # Settings = its scripts\play-foxhound.ps1 base set (29 Nov, 55d06914; 27 Nov 63b902f before; previous build 0cef07e kept in target\release\backup-0cef07e) with -SeriesS (1280x720 inside: the 8 GB choice),
 # DLSS off and no frame generation (both need downloads: not fetched), MFG Unlocker forced off (third-party DLL).
@@ -81,6 +81,7 @@ if ($Console -eq 'series-s' -and $Dlss -eq 'dlaa') { "DLAA on Series S crashes o
 # Frame generation: 0 off, 2 to 6 frames shown per frame drawn (an older file's 1 means 2).
 $fgTimes = 0
 if ($menu['VICTORY_MENU_FRAMEGEN'] -match '^[1-6]$') { $fgTimes = [math]::Max(2, [int]$menu['VICTORY_MENU_FRAMEGEN']) }
+$fgAsked = $fgTimes  # (cards without DLSS frame generation get FSR 3 frame generation for it, below)
 $fps = 1000
 if ($menu['VICTORY_MENU_FPS'] -match '^\d+$' -and [int]$menu['VICTORY_MENU_FPS'] -ge 1 -and [int]$menu['VICTORY_MENU_FPS'] -le 1000) { $fps = [int]$menu['VICTORY_MENU_FPS'] }
 "F1 settings: $(if (Test-Path $menuFile) { $menuFile } else { 'none saved yet' }) -> console $Console, DLSS $Dlss, fps cap $fps"
@@ -154,6 +155,23 @@ try {
             $fgTimes = 0
         }
     } else { $Dlss = 'off'; $fgTimes = 0; "DLSS off." }
+    # AMD FSR 3 frame generation (launcher SETTINGS > FRAME GENERATION on a card without DLSS frame generation): any card, for builds whose source
+    # reads VICTORY_FSR_FRAMEGEN, when DLSS frame generation is not on. AMD's signed DLLs: the build's own
+    # fidelityfx folder, else the launcher's shared <root>\amd-fidelityfx (from mk-repos -GetFsr).
+    if ($fgAsked -ge 2 -and -not $settings.ContainsKey('VICTORY_FRAMEGEN')) {
+        $fsrBuild = Get-ChildItem -LiteralPath (Join-Path $repo 'crates') -Recurse -Filter *.rs -ErrorAction SilentlyContinue |
+            Select-String -Pattern 'VICTORY_FSR_FRAMEGEN' -List -ErrorAction SilentlyContinue | Select-Object -First 1
+        $fsrTry = @((Join-Path $repo 'fidelityfx'), (Join-Path $base 'amd-fidelityfx')) + ($roots | Where-Object { $_ } | Select-Object -Unique | ForEach-Object { Join-Path $_ 'amd-fidelityfx' })
+        $fsr = $fsrTry | Where-Object { (Test-Path -LiteralPath (Join-Path $_ 'amd_fidelityfx_loader_dx12.dll')) -and (Test-Path -LiteralPath (Join-Path $_ 'amd_fidelityfx_framegeneration_dx12.dll')) } | Select-Object -First 1
+        if (-not $fsrBuild) { "FSR 3 frame generation: this build does not have it." }
+        elseif (-not $fsr) {
+            "FSR 3 frame generation was chosen, but AMD's files were not found. Looked in: $($fsrTry -join '; ')"
+            Set-Content -LiteralPath (Join-Path $run 'fsr-missing.txt') "looked in: $($fsrTry -join '; ')"
+        } else {
+            $settings.VICTORY_FSR_FRAMEGEN = '1'; $settings.VICTORY_FIDELITYFX_DIR = $fsr
+            "FSR 3 frame generation on ($fsr)."
+        }
+    }
     if ($Console -ne 'series-s') {
         if ($res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' } elseif ($res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }
     }
@@ -175,6 +193,26 @@ try {
         if (-not (Test-Path $bind)) { Copy-Item (Join-Path $repo 'bindings.ini') $bind }
         $settings.VICTORY_MNK_BINDINGS = $bind
         "Mouse and keyboard on: keys and sensitivity in $bind"
+    }
+    # Builds that turn keyboard and mouse into a stand-in pad read VICTORY_CONTROLS_FILE (others ignore it).
+    # Without the file they fall back to their own defaults: the mouse at 1200 counts/s = full stick (far too fast
+    # on a gaming mouse) and Z/C to aim and shoot. One file for every build, kept per PC; edits are kept, and the
+    # game reads it again within half a second of a change.
+    if (-not $settings.ContainsKey('VICTORY_CONTROLS_FILE')) {
+        $ctl = Join-Path $env:LOCALAPPDATA 'ProjectMK\controls.txt'
+        if (-not (Test-Path -LiteralPath $ctl)) {
+            New-Item -ItemType Directory -Force (Split-Path $ctl) | Out-Null
+            @(
+                '# Project MK keyboard and mouse controls. Each line: <pad button> <key> [<key>] (Windows key codes in hex).'
+                '# 01 left mouse, 02 right mouse, 04 middle mouse, 10 Shift, 11 Ctrl. The game re-reads this file while it runs.'
+                'mouse 1', 'sensitivity 0.35', 'invert_y 0', 'deadzone 0.15'
+                'menu 1B', 'view 09 4D', 'a 0D 20', 'b 08 52', 'x 10 58', 'y 46 59'
+                'up 26', 'down 28', 'left 25', 'right 27', 'lb 51', 'rb 45', 'ls 11', 'rs 56 04'
+                'lt 02 5A', 'rt 01 43', 'move_up 57', 'move_down 53', 'move_left 41', 'move_right 44'
+                'look_up 49', 'look_down 4B', 'look_left 4A', 'look_right 4C'
+            ) | Set-Content -LiteralPath $ctl -Encoding ascii
+        }
+        $settings.VICTORY_CONTROLS_FILE = $ctl
     }
     # For the menu: where it saves, how "SAVE AND RESTART" starts us again, and the current choices.
     $settings.VICTORY_MENU_FILE = $menuFile
